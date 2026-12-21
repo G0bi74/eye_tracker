@@ -102,13 +102,26 @@ def reject_outliers_mad(
     return [sample_list[i] for i in best_three]
 
 
-def _solve_ridge(design: np.ndarray, target: np.ndarray, ridge_alpha: float) -> np.ndarray:
-    """Solve ridge regression ``min ||Phi w - y||^2 + alpha ||w[1:]||^2`` (unpenalized bias w[0])."""
+def _solve_ridge(
+    design: np.ndarray,
+    target: np.ndarray,
+    ridge_alpha: float,
+    penalty_multipliers: Optional[Sequence[float]] = None,
+) -> np.ndarray:
+    """Solve anisotropic ridge regression ``min ||Phi w - y||^2 + sum_j (alpha * m_j) w_j^2``.
+
+    Bias column ``0`` is always unpenalized (``m_0 = 0``).
+    """
     num_features = design.shape[1]
     reg = np.zeros((num_features, num_features), dtype=np.float64)
     if num_features > 1 and ridge_alpha > 0.0:
         for i in range(1, num_features):
-            reg[i, i] = float(ridge_alpha)
+            mult = (
+                float(penalty_multipliers[i])
+                if (penalty_multipliers is not None and i < len(penalty_multipliers))
+                else 1.0
+            )
+            reg[i, i] = float(ridge_alpha) * max(0.0, mult)
 
     gram = design.T @ design + reg
     rhs = design.T @ target
@@ -124,20 +137,46 @@ def _solve_ridge(design: np.ndarray, target: np.ndarray, ridge_alpha: float) -> 
 
 
 def _min_feature_stds(model_type: str) -> tuple[float, ...]:
-    """Return minimum std floors per feature column to prevent live noise amplification.
+    """Return minimum std floors per feature column.
 
-    When a user keeps their head still during calibration, raw ``std(yaw)`` or
-    ``std(pitch)`` can be ~0.1-0.4 deg; flooring ``stds`` prevents dividing by a tiny
-    number and blowing up minor live head motion.
+    Uses large floors (``>= 5.0`` deg) for head yaw/pitch so a stationary head during
+    calibration never amplifies live head micro-motion, while keeping small floors
+    (``0.25`` deg / ``0.02`` blend) for eye signals so natural narrow vertical eye range
+    is never penalized away onto cross-axis head channels.
     """
     if model_type == "eye_head_poly":
-        return (1.0, 2.0, 2.0, 5.0, 5.0, 0.15, 0.15, 12.0, 12.0, 12.0)
+        return (1.0, 0.25, 0.25, 5.0, 5.0, 0.02, 0.02, 12.0, 12.0, 12.0)
     if model_type == "eye_head_linear":
-        return (1.0, 2.0, 2.0, 5.0, 5.0, 0.15, 0.15)
+        return (1.0, 0.25, 0.25, 5.0, 5.0, 0.02, 0.02)
     if model_type == "poly_head":
-        return (1.0, 2.0, 2.0, 5.0, 5.0, 12.0, 12.0, 12.0)
+        return (1.0, 0.25, 0.25, 5.0, 5.0, 12.0, 12.0, 12.0)
     if model_type == "linear_head":
-        return (1.0, 2.0, 2.0, 5.0, 5.0)
+        return (1.0, 0.25, 0.25, 5.0, 5.0)
+    return ()
+
+
+def _axis_ridge_multipliers(model_type: str, axis: str) -> tuple[float, ...]:
+    """Return per-feature ridge penalty multipliers with 10x cross-axis head damping.
+
+    - Horizontal screen axis (``"x"``): normal penalty on ``yaw`` (1x), 10x penalty on ``pitch``.
+    - Vertical screen axis (``"y"``): normal penalty on ``pitch`` (1x), 10x penalty on ``yaw``.
+    """
+    is_x = axis == "x"
+    yaw_mult = 1.0 if is_x else 10.0
+    pitch_mult = 10.0 if is_x else 1.0
+
+    if model_type == "eye_head_linear":
+        # [1, ex, ey, yaw, pitch, bx, by]
+        return (0.0, 1.0, 1.0, yaw_mult, pitch_mult, 1.0, 1.0)
+    if model_type == "eye_head_poly":
+        # [1, ex, ey, yaw, pitch, bx, by, ex^2, ey^2, ex*ey]
+        return (0.0, 1.0, 1.0, yaw_mult, pitch_mult, 1.0, 1.0, 1.0, 1.0, 1.0)
+    if model_type == "linear_head":
+        # [1, gx, gy, yaw, pitch]
+        return (0.0, 1.0, 1.0, yaw_mult, pitch_mult)
+    if model_type == "poly_head":
+        # [1, gx, gy, yaw, pitch, gx^2, gy^2, gx*gy]
+        return (0.0, 1.0, 1.0, yaw_mult, pitch_mult, 1.0, 1.0, 1.0)
     return ()
 
 
@@ -164,15 +203,15 @@ def _standardize_design(
     return standardized, means, stds
 
 
-def _select_ridge_alpha_loocv(
+def _select_ridge_alpha_loocv_1d(
     design_std: np.ndarray,
-    sx_arr: np.ndarray,
-    sy_arr: np.ndarray,
+    target_arr: np.ndarray,
     target_ids: np.ndarray,
     num_targets: int,
+    penalty_multipliers: Optional[Sequence[float]] = None,
     candidates: Sequence[float] = LOOCV_RIDGE_CANDIDATES,
 ) -> float:
-    """Pick ridge alpha minimizing Leave-One-Target-Out CV squared screen error."""
+    """Pick per-axis ridge alpha minimizing Leave-One-Target-Out CV MSE."""
     if num_targets < 2:
         return float(candidates[0])
 
@@ -188,11 +227,14 @@ def _select_ridge_alpha_loocv(
             train_mask = ~val_mask
             if not np.any(val_mask) or not np.any(train_mask):
                 continue
-            wx = _solve_ridge(design_std[train_mask], sx_arr[train_mask], alpha)
-            wy = _solve_ridge(design_std[train_mask], sy_arr[train_mask], alpha)
-            ex = design_std[val_mask] @ wx - sx_arr[val_mask]
-            ey = design_std[val_mask] @ wy - sy_arr[val_mask]
-            sq_err_sum += float(np.sum(ex * ex + ey * ey))
+            w = _solve_ridge(
+                design_std[train_mask],
+                target_arr[train_mask],
+                alpha,
+                penalty_multipliers=penalty_multipliers,
+            )
+            err = design_std[val_mask] @ w - target_arr[val_mask]
+            sq_err_sum += float(np.sum(err * err))
             val_count += int(np.sum(val_mask))
 
         mse = sq_err_sum / max(1, val_count)
@@ -370,10 +412,12 @@ def fit_gaze_calibration(
     fov_y = float(screen_fov_deg_y)
     calibration_mode = "9pt" if valid_targets >= 8 else "5pt"
 
-    # Standardized ridge models (6-tuple eye+head+blend or 4-tuple gaze+head)
+    # Standardized anisotropic ridge models (6-tuple eye+head+blend or 4-tuple gaze+head)
     if has_head_pose and valid_targets >= 4:
         if has_blend_channels:
-            model_type = "eye_head_poly" if valid_targets >= 8 else "eye_head_linear"
+            # Always use stable linear 7-feature model for 6-tuples (both 5pt & 9pt)
+            # to prevent uncentered quadratic extrapolation on live eye/head drift.
+            model_type = "eye_head_linear"
             phi_raw = _build_features_6tuple(
                 c0_arr, c1_arr, yaw_arr, pitch_arr, bx_arr, by_arr, model_type
             )
@@ -384,16 +428,22 @@ def fit_gaze_calibration(
         phi_std, means, stds = _standardize_design(
             phi_raw, min_stds=_min_feature_stds(model_type)
         )
+        mults_x = _axis_ridge_multipliers(model_type, "x")
+        mults_y = _axis_ridge_multipliers(model_type, "y")
 
         if ridge_alpha is None:
-            chosen_alpha = _select_ridge_alpha_loocv(
-                phi_std, sx_arr, sy_arr, target_ids, valid_targets
+            alpha_x = _select_ridge_alpha_loocv_1d(
+                phi_std, sx_arr, target_ids, valid_targets, penalty_multipliers=mults_x
+            )
+            alpha_y = _select_ridge_alpha_loocv_1d(
+                phi_std, sy_arr, target_ids, valid_targets, penalty_multipliers=mults_y
             )
         else:
-            chosen_alpha = max(0.0, float(ridge_alpha))
+            alpha_x = max(0.0, float(ridge_alpha))
+            alpha_y = alpha_x
 
-        w_x = _solve_ridge(phi_std, sx_arr, chosen_alpha)
-        w_y = _solve_ridge(phi_std, sy_arr, chosen_alpha)
+        w_x = _solve_ridge(phi_std, sx_arr, alpha_x, penalty_multipliers=mults_x)
+        w_y = _solve_ridge(phi_std, sy_arr, alpha_y, penalty_multipliers=mults_y)
 
         pred_x = phi_std @ w_x
         pred_y = phi_std @ w_y
@@ -559,6 +609,9 @@ def apply_gaze_calibration(
     else:
         sx = prof.ax * gx + prof.bx * gy + prof.cx
         sy = prof.ay * gx + prof.by * gy + prof.cy
+
+    sx += float(prof.gaze_offset_x)
+    sy += float(prof.gaze_offset_y)
 
     if clamp:
         sx = max(0.0, min(1.0, sx))

@@ -224,6 +224,10 @@ class CalibrationProfile:
     target_rmse_norm: float = 0.0
     target_rmse_deg: float = 0.0
 
+    # Etap 2.7: quick center-of-gaze offset correction in normalized screen units
+    gaze_offset_x: float = 0.0
+    gaze_offset_y: float = 0.0
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize calibration profile to a JSON-compatible dictionary."""
         offsets = default_recenter_offsets()
@@ -265,6 +269,8 @@ class CalibrationProfile:
             ),
             "target_rmse_norm": float(self.target_rmse_norm),
             "target_rmse_deg": float(self.target_rmse_deg),
+            "gaze_offset_x": float(self.gaze_offset_x),
+            "gaze_offset_y": float(self.gaze_offset_y),
         }
 
     @classmethod
@@ -339,4 +345,6 @@ class CalibrationProfile:
             feature_stds=stds,
             target_rmse_norm=max(0.0, _float("target_rmse_norm", defaults.target_rmse_norm)),
             target_rmse_deg=max(0.0, _float("target_rmse_deg", defaults.target_rmse_deg)),
+            gaze_offset_x=_float("gaze_offset_x", defaults.gaze_offset_x),
+            gaze_offset_y=_float("gaze_offset_y", defaults.gaze_offset_y),
         )

@@ -206,6 +206,15 @@ class GazeDotCanvas(QWidget):
         painter.setPen(prompt_color)
         painter.setFont(QFont("Segoe UI", 13, QFont.Bold))
         painter.drawText(QRect(0, h - 70, w, 35), Qt.AlignCenter, prompt)
+
+        # Subtle top-right ESC hint drawn directly on the 1:1 fullscreen canvas
+        esc_rect = QRect(max(16, w - 144), 16, 128, 28)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(31, 32, 36, 190))
+        painter.drawRoundedRect(esc_rect, 6, 6)
+        painter.setPen(QColor(161, 161, 170))
+        painter.setFont(QFont("Segoe UI", 10))
+        painter.drawText(esc_rect, Qt.AlignCenter, "ESC — Anuluj")
         painter.end()
 
 
@@ -325,8 +334,10 @@ class CalibrationWizard(QDialog):
         self.layout_root.setContentsMargins(50, 40, 50, 40)
         self.layout_root.setSpacing(25)
 
-        # Top Bar with Step & ESC hint
-        top_bar = QHBoxLayout()
+        # Top Bar with Step & ESC hint (wrapped so Step 2 hides chrome cleanly to 0px)
+        self.top_chrome = QWidget()
+        top_bar = QHBoxLayout(self.top_chrome)
+        top_bar.setContentsMargins(0, 0, 0, 0)
         mode_tag = "9-PUNKTOWA (3×3)" if self.num_points >= 9 else "5-PUNKTOWA"
         self.header_title = QLabel(
             f"BEAM EYE TRACKER — KALIBRACJA PEŁNOEKRANOWA {mode_tag}"
@@ -338,13 +349,13 @@ class CalibrationWizard(QDialog):
 
         top_bar.addStretch()
 
-        esc_hint = QLabel("Naciśnij [ESC], aby zamknąć")
-        esc_hint.setStyleSheet(
+        self.esc_hint = QLabel("Naciśnij [ESC], aby zamknąć")
+        self.esc_hint.setStyleSheet(
             "font-size: 13px; color: #71717a; background-color: #1f2024; "
             "padding: 6px 12px; border-radius: 6px;"
         )
-        top_bar.addWidget(esc_hint)
-        self.layout_root.addLayout(top_bar)
+        top_bar.addWidget(self.esc_hint)
+        self.layout_root.addWidget(self.top_chrome)
 
         # Stepper Progress Indicator
         self.step_label = QLabel(
@@ -446,8 +457,10 @@ class CalibrationWizard(QDialog):
 
         self.stack.addWidget(self.page_result)
 
-        # Bottom Action Bar
-        bottom_box = QHBoxLayout()
+        # Bottom Action Bar (wrapped so Step 2 hides chrome cleanly to 0px)
+        self.bottom_chrome = QWidget()
+        bottom_box = QHBoxLayout(self.bottom_chrome)
+        bottom_box.setContentsMargins(0, 0, 0, 0)
         self.btn_cancel = QPushButton("Anuluj (ESC)")
         self.btn_cancel.setStyleSheet("background-color: #27272a; color: #a1a1aa;")
         self.btn_cancel.clicked.connect(self.reject)
@@ -460,7 +473,7 @@ class CalibrationWizard(QDialog):
         self.btn_action.clicked.connect(self.on_action_clicked)
         bottom_box.addWidget(self.btn_action)
 
-        self.layout_root.addLayout(bottom_box)
+        self.layout_root.addWidget(self.bottom_chrome)
 
     @Slot(QImage, object, object)
     def on_frame(
@@ -561,6 +574,25 @@ class CalibrationWizard(QDialog):
         if self.current_step == 1:
             self.page_gaze.update_progress()
 
+    def _set_fullscreen_canvas_mode(self, active: bool) -> None:
+        """Toggle true 1:1 monitor-spanning canvas in Step 2 (zero chrome/margins)."""
+        show_chrome = not bool(active)
+        self.top_chrome.setVisible(show_chrome)
+        self.header_title.setVisible(show_chrome)
+        self.esc_hint.setVisible(show_chrome)
+        self.step_label.setVisible(show_chrome)
+        self.step_progress.setVisible(show_chrome)
+        self.bottom_chrome.setVisible(show_chrome)
+        self.btn_cancel.setVisible(show_chrome)
+        self.btn_action.setVisible(show_chrome)
+
+        if active:
+            self.layout_root.setContentsMargins(0, 0, 0, 0)
+            self.layout_root.setSpacing(0)
+        else:
+            self.layout_root.setContentsMargins(50, 40, 50, 40)
+            self.layout_root.setSpacing(25)
+
     def _start_target_sequence(self, retry: bool = False) -> None:
         self.current_step = 1
         self.step_label.setText(
@@ -569,8 +601,8 @@ class CalibrationWizard(QDialog):
             else f"Krok 2 z 3: Skup wzrok kolejno na {self.num_points} pulsujących punktach ekranu"
         )
         self.step_progress.setValue(2)
+        self._set_fullscreen_canvas_mode(True)
         self.stack.setCurrentIndex(1)
-        self.btn_action.setVisible(False)
         self.current_point_idx = 0
         self.point_phase = "settle"
         self.skipped_blink_frames = 0
@@ -630,6 +662,7 @@ class CalibrationWizard(QDialog):
     def _finish_calibration(self) -> None:
         self.point_timer.stop()
         self.current_step = 2
+        self._set_fullscreen_canvas_mode(False)
         self.step_progress.setValue(3)
         self.stack.setCurrentIndex(2)
 

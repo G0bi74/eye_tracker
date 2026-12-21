@@ -40,6 +40,7 @@ from app.config.settings_store import (
     AppSettings,
     SettingsStore,
 )
+from app.core.calibration_math import apply_gaze_calibration
 from app.core.models import CalibrationProfile, Pose6DoF
 from app.outputs.opentrack_udp import OpenTrackBroadcaster
 from app.tracking.camera_worker import CameraWorker, tracker_display_label
@@ -680,6 +681,9 @@ class BeamEyeTrackerApp(QMainWindow):
         g_layout.addWidget(QLabel("Przełącznik nakładki wzroku:"), 2, 0)
         g_layout.addWidget(QLabel("<b>F10</b>"), 2, 1)
 
+        g_layout.addWidget(QLabel("Wyśrodkowanie wzroku (nakładka):"), 3, 0)
+        g_layout.addWidget(QLabel("<b>Shift+F12</b>"), 3, 1)
+
         layout.addWidget(grp)
         layout.addStretch()
         return w
@@ -863,6 +867,28 @@ class BeamEyeTrackerApp(QMainWindow):
         s_box.addWidget(self.lbl_ov_smooth)
         g_layout.addLayout(s_box)
 
+        gaze_hint = QLabel(
+            "Patrz w środek monitora i kliknij, aby skorygować przesunięcie:"
+        )
+        gaze_hint.setStyleSheet("color: #a1a1aa; font-size: 12px; padding-top: 6px;")
+        gaze_hint.setWordWrap(True)
+        g_layout.addWidget(gaze_hint)
+
+        recenter_row = QHBoxLayout()
+        self.btn_recenter_gaze = QPushButton("Wyśrodkuj wzrok (Shift+F12)")
+        self.btn_recenter_gaze.clicked.connect(self.recenter_gaze_center)
+        recenter_row.addWidget(self.btn_recenter_gaze)
+
+        self.btn_reset_gaze_offset = QPushButton("Resetuj korektę")
+        self.btn_reset_gaze_offset.clicked.connect(self.reset_gaze_offset)
+        recenter_row.addWidget(self.btn_reset_gaze_offset)
+        g_layout.addLayout(recenter_row)
+
+        self.lbl_gaze_offset = QLabel()
+        self.lbl_gaze_offset.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        self._refresh_gaze_offset_label()
+        g_layout.addWidget(self.lbl_gaze_offset)
+
         layout.addWidget(grp)
         layout.addStretch()
         return w
@@ -971,6 +997,14 @@ class BeamEyeTrackerApp(QMainWindow):
             )
             self.btn_start_calib.setText("Rozpocznij Kalibrację Pełnoekranową")
 
+    def _refresh_gaze_offset_label(self) -> None:
+        prof = self.settings.calibration
+        dx_pct = float(prof.gaze_offset_x) * 100.0
+        dy_pct = float(prof.gaze_offset_y) * 100.0
+        self.lbl_gaze_offset.setText(
+            f"Korekta środka wzroku: X {dx_pct:+.1f}%, Y {dy_pct:+.1f}%"
+        )
+
     def _refresh_udp_labels(self) -> None:
         endpoint = f"{self.broadcaster.host}:{self.broadcaster.port}"
         if self.broadcaster.enabled:
@@ -990,6 +1024,7 @@ class BeamEyeTrackerApp(QMainWindow):
 
     def setup_hotkeys(self) -> None:
         QShortcut(QKeySequence("F12"), self, self.recenter_tracking)
+        QShortcut(QKeySequence("Shift+F12"), self, self.recenter_gaze_center)
         QShortcut(QKeySequence("F11"), self, self.toggle_pause)
         QShortcut(QKeySequence("F10"), self, self.toggle_overlay)
 
@@ -1185,6 +1220,43 @@ class BeamEyeTrackerApp(QMainWindow):
         """Request zero-drift recentering strictly on raw_pose inside CameraWorker."""
         self.camera_worker.request_recenter()
 
+    def recenter_gaze_center(self) -> None:
+        """Apply quick center-screen gaze offset correction (Shift+F12) without full recalibration."""
+        profile = self.settings.calibration
+        if not profile.calibrated or not self.current_raw_pose.face_detected:
+            return
+
+        base_profile = CalibrationProfile.from_dict(profile.to_dict())
+        base_profile.gaze_offset_x = 0.0
+        base_profile.gaze_offset_y = 0.0
+
+        raw_sx, raw_sy = apply_gaze_calibration(
+            self.current_raw_pose.gaze_x,
+            self.current_raw_pose.gaze_y,
+            base_profile,
+            clamp=False,
+            yaw=self.current_raw_pose.yaw,
+            pitch=self.current_raw_pose.pitch,
+            eye_x=self.current_raw_pose.eye_gaze_x,
+            eye_y=self.current_raw_pose.eye_gaze_y,
+            blend_x=self.current_raw_pose.blend_gaze_x,
+            blend_y=self.current_raw_pose.blend_gaze_y,
+        )
+        profile.gaze_offset_x = max(-0.35, min(0.35, 0.5 - float(raw_sx)))
+        profile.gaze_offset_y = max(-0.35, min(0.35, 0.5 - float(raw_sy)))
+        self.gaze_overlay.set_calibration_profile(profile)
+        self._refresh_gaze_offset_label()
+        self._save_settings()
+
+    def reset_gaze_offset(self) -> None:
+        """Clear manual center-screen gaze offset correction back to (0.0, 0.0)."""
+        profile = self.settings.calibration
+        profile.gaze_offset_x = 0.0
+        profile.gaze_offset_y = 0.0
+        self.gaze_overlay.set_calibration_profile(profile)
+        self._refresh_gaze_offset_label()
+        self._save_settings()
+
     @Slot(dict)
     def on_recenter_applied(self, offsets: dict) -> None:
         self.settings.calibration.recenter_offsets = dict(offsets)
@@ -1244,6 +1316,7 @@ class BeamEyeTrackerApp(QMainWindow):
         self.settings.calibration = profile
         self.gaze_overlay.set_calibration_profile(profile)
         self._sync_calibration_badges()
+        self._refresh_gaze_offset_label()
         self._save_settings()
 
     @Slot(QImage, object, object)

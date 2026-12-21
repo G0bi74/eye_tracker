@@ -241,6 +241,8 @@ class TestSettingsStore(unittest.TestCase):
                 feature_weights_y=wy,
                 feature_means=means,
                 feature_stds=stds,
+                gaze_offset_x=0.075,
+                gaze_offset_y=-0.115,
             )
 
             settings = AppSettings(calibration=cal)
@@ -255,6 +257,8 @@ class TestSettingsStore(unittest.TestCase):
             self.assertEqual(loaded.calibration.feature_stds, stds)
             self.assertAlmostEqual(loaded.calibration.target_rmse_norm, 0.011, places=9)
             self.assertAlmostEqual(loaded.calibration.target_rmse_deg, 0.49, places=9)
+            self.assertAlmostEqual(loaded.calibration.gaze_offset_x, 0.075, places=9)
+            self.assertAlmostEqual(loaded.calibration.gaze_offset_y, -0.115, places=9)
 
 
 if __name__ == "__main__":
