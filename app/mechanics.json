@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "head_tracking_translation_beta",
+      "group": "filter",
+      "value": 0.05,
+      "unit": "ratio",
+      "source": "0x141f0e320"
+    },
+    {
+      "name": "head_tracking_translation_fcmin",
+      "group": "filter",
+      "value": 1.0,
+      "unit": "Hz",
+      "source": "0x141f0e320"
+    },
+    {
+      "name": "head_tracking_rotation_beta",
+      "group": "filter",
+      "value": 0.08,
+      "unit": "ratio",
+      "source": "0x141f0e320"
+    },
+    {
+      "name": "head_tracking_rotation_fcmin",
+      "group": "filter",
+      "value": 1.2,
+      "unit": "Hz",
+      "source": "0x141f0e320"
+    },
+    {
+      "name": "head_rotation_adaptive_exponent",
+      "group": "filter",
+      "value": 1.5,
+      "unit": "ratio",
+      "source": "0x141f0e320"
+    },
+    {
+      "name": "head_rotation_adaptive_importance",
+      "group": "filter",
+      "value": 0.5,
+      "unit": "ratio",
+      "source": "0x141f0e320"
+    },
+    {
+      "name": "opentrack_default_udp_port",
+      "group": "network",
+      "value": 4242,
+      "unit": "port",
+      "source": "0x141f0fae0"
+    },
+    {
+      "name": "head_yaw_max_output",
+      "group": "gaming",
+      "value": 90.0,
+      "unit": "deg",
+      "source": "0x141ef3fba"
+    },
+    {
+      "name": "head_pitch_max_output",
+      "group": "gaming",
+      "value": 60.0,
+      "unit": "deg",
+      "source": "0x141ef4094"
+    },
+    {
+      "name": "head_roll_max_output",
+      "group": "gaming",
+      "value": 45.0,
+      "unit": "deg",
+      "source": "0x141ef4101"
+    },
+    {
+      "name": "head_rotation_deadzone",
+      "group": "gaming",
+      "value": 2.0,
+      "unit": "deg",
+      "source": "0x141ef3f88"
+    },
+    {
+      "name": "gaze_overlay_color_red",
+      "group": "overlay",
+      "value": 120,
+      "unit": "rgb",
+      "source": "0x141f0cf50"
+    },
+    {
+      "name": "gaze_overlay_color_green",
+      "group": "overlay",
+      "value": 90,
+      "unit": "rgb",
+      "source": "0x141f0cf50"
+    },
+    {
+      "name": "gaze_overlay_color_blue",
+      "group": "overlay",
+      "value": 230,
+      "unit": "rgb",
+      "source": "0x141f0cf50"
+    },
+    {
+      "name": "gaze_overlay_color_alpha",
+      "group": "overlay",
+      "value": 180,
+      "unit": "alpha",
+      "source": "0x141f0cf50"
+    },
+    {
+      "name": "gaze_overlay_radius_percentage",
+      "group": "overlay",
+      "value": 45,
+      "unit": "px",
+      "source": "0x141f0cf50"
+    },
+    {
+      "name": "mouse_jump_mode",
+      "group": "productivity",
+      "value": true,
+      "source": "0x141f0e020"
+    },
+    {
+      "name": "blur_intensity",
+      "group": "privacy",
+      "value": 70,
+      "unit": "percent",
+      "source": "0x141f0e020"
+    },
+    {
+      "name": "dim_intensity",
+      "group": "privacy",
+      "value": 60,
+      "unit": "percent",
+      "source": "0x141f0e020"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+# Craft Anything platform metadata, transcripts, logs, and check artifacts
+/craft.json
+/feed.json
+/transcript.json
+/usage.json
+/build-activity.log
+/inbox/
+/investigation.cany/
+/checks/
+/pinned/
+
+# Machine-specific local Python launcher shims (hardcoded local interpreter paths)
+/python.exe
+/python3.exe
+/app/python.exe
+/app/python3.exe
+/app/python.bat
+/app/python.cmd
+
+# Generated verification screenshots
+/app/shots/
+
+# Python caches, environments, and build outputs
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs, IDE, and OS files
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
