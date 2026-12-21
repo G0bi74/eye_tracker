@@ -849,6 +849,20 @@ class BeamEyeTrackerApp(QMainWindow):
         a_box.addWidget(self.lbl_a)
         g_layout.addLayout(a_box)
 
+        g_layout.addWidget(
+            QLabel("Stabilność i Płynność Nakładki (Blokada Fiksacji):")
+        )
+        smooth_pct = int(round(self.settings.smoothing * 100))
+        self.sld_ov_smooth = QSlider(Qt.Horizontal)
+        self.sld_ov_smooth.setRange(0, 100)
+        self.sld_ov_smooth.setValue(smooth_pct)
+        self.lbl_ov_smooth = QLabel(f"{smooth_pct}%")
+        self.sld_ov_smooth.valueChanged.connect(self.on_smoothing_changed)
+        s_box = QHBoxLayout()
+        s_box.addWidget(self.sld_ov_smooth)
+        s_box.addWidget(self.lbl_ov_smooth)
+        g_layout.addLayout(s_box)
+
         layout.addWidget(grp)
         layout.addStretch()
         return w
@@ -1107,8 +1121,15 @@ class BeamEyeTrackerApp(QMainWindow):
         self._push_worker_settings()
 
     def on_smoothing_changed(self, value: int) -> None:
-        smooth = float(value) / 100.0
-        self.lbl_smooth.setText(f"{value}%")
+        clamped = max(0, min(100, int(value)))
+        smooth = float(clamped) / 100.0
+        for sld in (self.sld_smooth, self.sld_ov_smooth):
+            if sld.value() != clamped:
+                sld.blockSignals(True)
+                sld.setValue(clamped)
+                sld.blockSignals(False)
+        self.lbl_smooth.setText(f"{clamped}%")
+        self.lbl_ov_smooth.setText(f"{clamped}%")
         self.settings.smoothing = smooth
         self.gaze_overlay.set_smoothing(smooth)
         self._push_worker_settings()

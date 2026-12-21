@@ -330,6 +330,8 @@ class CameraWorker(QThread):
         self._cap: Optional[cv2.VideoCapture] = None
         self._camera_index: int = int(self._settings.camera_index)
         self._applied_cam_fps: int = int(self._settings.fps)
+        self._camera_reported_fps: float = 0.0
+        self._last_capture_read_sec: float = 0.0
         self._video_path: Optional[str] = str(video_path) if video_path else None
         self._sim_mode: bool = bool(sim_mode)
         self._source_mode: str = "disconnected"  # "camera" | "video" | "sim" | "disconnected"
@@ -543,6 +545,11 @@ class CameraWorker(QThread):
                 except Exception:
                     pass
             self._applied_cam_fps = fps_clamped
+            try:
+                reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            except Exception:
+                reported_fps = 0.0
+            self._camera_reported_fps = reported_fps if reported_fps > 1.0 else 0.0
             w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
             h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
             self._is_connected = True
@@ -701,6 +708,8 @@ class CameraWorker(QThread):
             ):
                 try:
                     self._cap.set(cv2.CAP_PROP_FPS, float(target_cam_fps))
+                    reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    self._camera_reported_fps = reported_fps if reported_fps > 1.0 else 0.0
                 except Exception:
                     pass
                 self._applied_cam_fps = target_cam_fps
@@ -923,7 +932,9 @@ class CameraWorker(QThread):
             return self._generate_sim_frame(dt)
 
         if self._cap is not None and self._cap.isOpened():
+            read_t0 = time.monotonic()
             ret, frame = self._cap.read()
+            self._last_capture_read_sec = time.monotonic() - read_t0
             if (not ret or frame is None) and self._source_mode == "video":
                 # Loop video replay cleanly from frame 0
                 try:
@@ -1038,11 +1049,23 @@ class CameraWorker(QThread):
 
                 self.frame_ready.emit(q_img, raw_pose, filtered_pose)
 
-                # Elapsed-aware frame pacing synced with AppSettings.fps
+                # Elapsed-aware frame pacing:
+                # For live physical cameras whose cap.read() already blocks to pace
+                # hardware delivery, skip artificial time.sleep() unless target_fps
+                # explicitly throttles below the camera's actual rate (avoids Windows
+                # timer-granularity jitter and added latency).
                 target_fps = max(5, int(settings_snap.fps))
                 elapsed = time.monotonic() - loop_start
                 sleep_sec = (1.0 / float(target_fps)) - elapsed
-                if sleep_sec > 0.0:
+                if self._source_mode == "camera":
+                    cam_blocks = self._last_capture_read_sec >= 0.004
+                    user_throttled = (
+                        self._camera_reported_fps > 0.0
+                        and float(target_fps) < (self._camera_reported_fps - 2.0)
+                    )
+                    if (not cam_blocks or user_throttled) and sleep_sec > 0.002:
+                        time.sleep(sleep_sec)
+                elif sleep_sec > 0.0:
                     time.sleep(sleep_sec)
         finally:
             self._release_capture()

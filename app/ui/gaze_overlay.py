@@ -3,17 +3,18 @@
 Uses ``apply_gaze_calibration()`` from ``app.core.calibration_math`` with the
 unified screen-space Y-down gaze convention (``+gaze_x`` right, ``+gaze_y`` down),
 forwards head ``yaw``/``pitch`` plus separated eye & blendshape gaze features,
-smooths screen coordinates through the adaptive fixation/saccade
-``GazeFixationFilter``, freezes position during blinks, and supports
-multi-monitor placement via ``screen_index``.
+smooths screen coordinates through the 2-state ``GazeFixationFilter``, animates
+at 60 Hz with framerate-independent exponential smoothing, freezes position
+during blinks, and supports multi-monitor placement via ``screen_index``.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Optional
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -25,6 +26,11 @@ from app.core.models import CalibrationProfile, Pose6DoF
 
 class GazeOverlayWindow(QWidget):
     """Translucent always-on-top click-through bubble tracking the user's gaze."""
+
+    ANIM_INTERVAL_MS: int = 16  # ~60 Hz display interpolation
+    TAU_LOCKED_SEC: float = 0.10
+    TAU_UNLOCKED_SEC: float = 0.038
+    STOP_EPSILON: float = 0.0005
 
     def __init__(
         self,
@@ -51,7 +57,11 @@ class GazeOverlayWindow(QWidget):
 
         self.gaze_x_norm: float = 0.5
         self.gaze_y_norm: float = 0.5
-        self.visible_enabled: bool = True
+        self._target_x: float = 0.5
+        self._target_y: float = 0.5
+        self._last_anim_time: float = time.monotonic()
+
+        self.visible_enabled: bool = False
         self.screen_index: int = 0
         self.calibration_profile: CalibrationProfile = (
             calibration_profile
@@ -59,10 +69,15 @@ class GazeOverlayWindow(QWidget):
             else CalibrationProfile()
         )
 
-        # Adaptive fixation/saccade screen-space filter
+        # Adaptive 2-state fixation/saccade screen-space filter
         self._screen_filter: GazeFixationFilter = create_gaze_screen_filter(
             smoothing=smoothing
         )
+
+        # Lightweight 60 Hz display interpolation timer (runs only while visible)
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(self.ANIM_INTERVAL_MS)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
 
         self.set_screen_index(screen_index)
 
@@ -113,12 +128,16 @@ class GazeOverlayWindow(QWidget):
             self.update()
 
     def set_overlay_visible(self, enabled: bool) -> None:
-        """Explicitly show or hide the overlay window in sync with UI state."""
+        """Explicitly show or hide the overlay window and manage the 60 Hz timer."""
         self.visible_enabled = bool(enabled)
         if self.visible_enabled:
+            self._last_anim_time = time.monotonic()
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
             self.show()
             self.update()
         else:
+            self._anim_timer.stop()
             self.hide()
 
     def apply_settings(
@@ -138,11 +157,49 @@ class GazeOverlayWindow(QWidget):
         self.set_overlay_visible(bool(settings.overlay_enabled and allow_show))
 
     def set_normalized_gaze(self, sx: float, sy: float) -> None:
-        """Set normalized screen coordinates ``(sx, sy)`` directly in ``[0.0, 1.0]``."""
-        self.gaze_x_norm = max(0.0, min(1.0, float(sx)))
-        self.gaze_y_norm = max(0.0, min(1.0, float(sy)))
+        """Set displayed and target normalized screen coordinates immediately."""
+        clamped_x = max(0.0, min(1.0, float(sx)))
+        clamped_y = max(0.0, min(1.0, float(sy)))
+        self._target_x = clamped_x
+        self._target_y = clamped_y
+        self.gaze_x_norm = clamped_x
+        self.gaze_y_norm = clamped_y
         if self.visible_enabled:
             self.update()
+
+    def _set_target_gaze(self, sx: float, sy: float) -> None:
+        """Update target gaze coordinates for 60 Hz smooth interpolation."""
+        clamped_x = max(0.0, min(1.0, float(sx)))
+        clamped_y = max(0.0, min(1.0, float(sy)))
+        self._target_x = clamped_x
+        self._target_y = clamped_y
+        if not self._anim_timer.isActive():
+            self.gaze_x_norm = clamped_x
+            self.gaze_y_norm = clamped_y
+
+    def _on_anim_tick(self) -> None:
+        """Interpolate displayed bubble smoothly at 60 Hz toward filtered target."""
+        now = time.monotonic()
+        dt = max(0.001, min(0.1, now - self._last_anim_time))
+        self._last_anim_time = now
+
+        if not self.visible_enabled:
+            return
+
+        dx = self._target_x - self.gaze_x_norm
+        dy = self._target_y - self.gaze_y_norm
+        if math.hypot(dx, dy) < self.STOP_EPSILON:
+            return
+
+        tau = (
+            self.TAU_LOCKED_SEC
+            if self._screen_filter.is_locked
+            else self.TAU_UNLOCKED_SEC
+        )
+        factor = 1.0 - math.exp(-dt / tau)
+        self.gaze_x_norm = max(0.0, min(1.0, self.gaze_x_norm + dx * factor))
+        self.gaze_y_norm = max(0.0, min(1.0, self.gaze_y_norm + dy * factor))
+        self.update()
 
     def set_gaze(
         self,
@@ -177,12 +234,12 @@ class GazeOverlayWindow(QWidget):
         raw_pose: Pose6DoF,
         filtered_pose: Pose6DoF,
     ) -> None:
-        """Update bubble position from raw (when calibrated) or filtered pose.
+        """Update target bubble position from raw (when calibrated) or filtered pose.
 
         Freezes target position when face is lost or ``raw_pose.is_blinking`` is
         True so blinking never causes spurious gaze jumps. Passes full head, eye,
-        and blendshape features to ``apply_gaze_calibration()`` and smooths the
-        resulting screen coordinates through ``GazeFixationFilter``.
+        and blendshape features to ``apply_gaze_calibration()``, filters through
+        ``GazeFixationFilter``, and hands off to the 60 Hz interpolation timer.
         """
         if not raw_pose.face_detected or raw_pose.is_blinking:
             return
@@ -211,7 +268,7 @@ class GazeOverlayWindow(QWidget):
             )
 
         sx, sy = self._screen_filter.filter_point(time.monotonic(), raw_sx, raw_sy)
-        self.set_normalized_gaze(sx, sy)
+        self._set_target_gaze(sx, sy)
 
     def paintEvent(self, event) -> None:
         if not self.visible_enabled:
@@ -235,3 +292,7 @@ class GazeOverlayWindow(QWidget):
         painter.setBrush(QColor(255, 255, 255, 220))
         painter.drawEllipse(QPoint(gx, gy), 4, 4)
         painter.end()
+
+    def closeEvent(self, event) -> None:
+        self._anim_timer.stop()
+        super().closeEvent(event)

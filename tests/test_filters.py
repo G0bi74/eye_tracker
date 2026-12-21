@@ -200,26 +200,35 @@ class TestPoseFilterBank(unittest.TestCase):
 
 
 class TestGazeFixationFilter(unittest.TestCase):
-    def test_fixation_micro_jitter_attenuation_and_deadband(self) -> None:
-        rng = np.random.default_rng(314)
-        raw_x = 0.50 + rng.normal(0.0, 0.008, size=240)
-        raw_y = 0.50 + rng.normal(0.0, 0.008, size=240)
+    def test_realistic_30fps_webcam_noise_stays_locked_and_cuts_std_over_4x(self) -> None:
+        """Realistic 30 FPS webcam noise (sigma=0.025 = +-2.5% screen) stays locked with std < 0.006."""
+        rng = np.random.default_rng(2026)
+        raw_x = 0.50 + rng.normal(0.0, 0.025, size=240)
+        raw_y = 0.50 + rng.normal(0.0, 0.025, size=240)
 
-        flt = create_gaze_screen_filter(smoothing=0.6)
+        flt = create_gaze_screen_filter(smoothing=0.5)
         self.assertIsInstance(flt, GazeFixationFilter)
 
         out_x: list[float] = []
         out_y: list[float] = []
+        always_locked = True
         for i in range(240):
-            fx, fy = flt.filter_point(i / 60.0, float(raw_x[i]), float(raw_y[i]))
+            fx, fy = flt.filter_point(i / 30.0, float(raw_x[i]), float(raw_y[i]))
             out_x.append(fx)
             out_y.append(fy)
+            if not flt.is_locked:
+                always_locked = False
 
-        # Skip initial 30 warmup frames
-        self.assertLess(float(np.std(out_x[30:])), 0.4 * float(np.std(raw_x[30:])))
-        self.assertLess(float(np.std(out_y[30:])), 0.4 * float(np.std(raw_y[30:])))
-        self.assertAlmostEqual(float(np.mean(out_x[30:])), 0.50, delta=0.01)
-        self.assertAlmostEqual(float(np.mean(out_y[30:])), 0.50, delta=0.01)
+        self.assertTrue(always_locked, "Filter unexpectedly unlocked on +-2.5% fixation noise")
+        self.assertTrue(flt.is_locked)
+        std_x = float(np.std(out_x[15:]))
+        std_y = float(np.std(out_y[15:]))
+        self.assertLess(std_x, 0.006)
+        self.assertLess(std_y, 0.006)
+        self.assertLess(std_x, float(np.std(raw_x[15:])) / 4.0)
+        self.assertLess(std_y, float(np.std(raw_y[15:])) / 4.0)
+        self.assertAlmostEqual(float(np.mean(out_x[15:])), 0.50, delta=0.015)
+        self.assertAlmostEqual(float(np.mean(out_y[15:])), 0.50, delta=0.015)
 
         # Sub-deadband micro-tremor holds completely steady
         flt.reset()
@@ -228,30 +237,68 @@ class TestGazeFixationFilter(unittest.TestCase):
         held_pts = [flt.filter_point(i / 60.0, x, 0.50) for i, x in enumerate(tiny_x, start=1)]
         self.assertTrue(all(pt == (0.50, 0.50) for pt in held_pts))
 
-    def test_fast_saccade_catches_up_within_few_frames(self) -> None:
+    def test_single_frame_spike_ignored_while_locked(self) -> None:
+        """A single-frame 0.85 spike during fixation must not unlock or move output >= 0.005."""
         flt = create_gaze_screen_filter(smoothing=0.5)
-        for i in range(30):
-            flt.filter_point(i / 60.0, 0.20, 0.20)
+        for i in range(10):
+            flt.filter_point(i / 30.0, 0.50, 0.50)
+        self.assertTrue(flt.is_locked)
 
-        # Instant saccade from (0.20, 0.20) -> (0.80, 0.80)
-        sx, sy = 0.20, 0.20
-        for step in range(1, 7):
-            sx, sy = flt.filter_point((30 + step) / 60.0, 0.80, 0.80)
+        # Inject 1-frame spike to (0.85, 0.85)
+        sx_spike, sy_spike = flt.filter_point(10 / 30.0, 0.85, 0.85)
+        self.assertTrue(flt.is_locked)
+        self.assertLess(math.hypot(sx_spike - 0.50, sy_spike - 0.50), 0.005)
 
-        self.assertAlmostEqual(sx, 0.80, delta=0.03)
-        self.assertAlmostEqual(sy, 0.80, delta=0.03)
+        # Return to (0.50, 0.50) on next frame
+        sx_after, sy_after = flt.filter_point(11 / 30.0, 0.50, 0.50)
+        self.assertTrue(flt.is_locked)
+        self.assertLess(math.hypot(sx_after - 0.50, sy_after - 0.50), 0.005)
+
+    def test_fast_saccade_unlocks_catches_up_and_relocks(self) -> None:
+        """2 consecutive frames at 0.8 unlock, catch up (> 0.72) in <= 8 frames, then re-lock."""
+        for fps in (30.0, 60.0):
+            with self.subTest(fps=fps):
+                flt = create_gaze_screen_filter(smoothing=0.5)
+                for i in range(15):
+                    flt.filter_point(i / fps, 0.20, 0.20)
+                self.assertTrue(flt.is_locked)
+
+                # Frame 1 at 0.8: waiting on 2-frame confirmation
+                flt.filter_point(15 / fps, 0.80, 0.80)
+                self.assertTrue(flt.is_locked)
+
+                # Frame 2 at 0.8: confirmed saccade -> immediately unlocks
+                flt.filter_point(16 / fps, 0.80, 0.80)
+                self.assertFalse(flt.is_locked)
+
+                # By frame 8 of the saccade, output must have caught up > 0.72
+                sx, sy = 0.20, 0.20
+                for step in range(2, 8):
+                    sx, sy = flt.filter_point((15 + step) / fps, 0.80, 0.80)
+                self.assertGreater(sx, 0.72)
+                self.assertGreater(sy, 0.72)
+
+                # After settling at (0.80, 0.80), filter re-locks automatically
+                for step in range(8, 25):
+                    sx, sy = flt.filter_point((15 + step) / fps, 0.80, 0.80)
+                self.assertTrue(flt.is_locked)
+                self.assertAlmostEqual(sx, 0.80, delta=0.02)
+                self.assertAlmostEqual(sy, 0.80, delta=0.02)
 
     def test_set_smoothing_reset_and_non_finite_guard(self) -> None:
         flt = create_gaze_screen_filter(smoothing=0.2)
         low_s_deadband = flt._deadband
+        low_s_lock = flt._lock_radius
         flt.set_smoothing(0.9)
         self.assertGreater(flt._deadband, low_s_deadband)
+        self.assertGreater(flt._lock_radius, low_s_lock)
 
         flt.filter_point(1.0, 0.35, 0.65)
         self.assertEqual(flt.filter_point(1.05, math.nan, 0.5), (0.35, 0.65))
         self.assertEqual(flt.filter_point(1.10, 0.5, math.inf), (0.35, 0.65))
 
         flt.reset()
+        self.assertTrue(flt.is_locked)
         self.assertEqual(flt.filter_point(0.0, 0.12, 0.88), (0.12, 0.88))
 
 

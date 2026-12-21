@@ -454,6 +454,48 @@ class TestCalibrationMath(unittest.TestCase):
             err = math.hypot(pred_x - sx, pred_y - sy)
             self.assertLess(err, 0.03, f"Unseen target ({sx}, {sy}) error {err:.4f} >= 0.03")
 
+    def test_stationary_head_calibration_prevents_live_yaw_explosion(self) -> None:
+        """When head stays nearly still during calibration (std ~ 0.15 deg), live 3 deg yaw must not explode."""
+        targets = get_calibration_targets(9)
+        rng = np.random.default_rng(2606)
+
+        dataset: dict[tuple[float, float], list[tuple[float, float, float, float, float, float]]] = {}
+        for sx, sy in targets:
+            ex_base = (sx - 0.50) / 0.015
+            ey_base = (sy - 0.50) / 0.020
+            samples: list[tuple[float, float, float, float, float, float]] = []
+            for _ in range(25):
+                # Stationary head with tiny ~0.15 deg jitter during calibration
+                yaw = float(rng.normal(0.0, 0.15))
+                pitch = float(rng.normal(0.0, 0.15))
+                ex = ex_base + float(rng.normal(0.0, 0.4))
+                ey = ey_base + float(rng.normal(0.0, 0.4))
+                bx = max(-1.0, min(1.0, ex / 35.0 + float(rng.normal(0.0, 0.015))))
+                by = max(-1.0, min(1.0, ey / 25.0 + float(rng.normal(0.0, 0.015))))
+                samples.append((ex, ey, yaw, pitch, bx, by))
+            dataset[(sx, sy)] = samples
+
+        profile = fit_gaze_calibration(dataset, trim_ratio=0.20, ridge_alpha=None)
+        self.assertTrue(profile.calibrated)
+        self.assertEqual(profile.model_type, "eye_head_poly")
+        self.assertIsNotNone(profile.feature_stds)
+        # Yaw (index 3) and pitch (index 4) stds must be floored at >= 5.0 deg
+        self.assertGreaterEqual(profile.feature_stds[3], 5.0)
+        self.assertGreaterEqual(profile.feature_stds[4], 5.0)
+
+        # Baseline center gaze vs live +3 deg yaw shift must stay stable (no explosion)
+        base_x, base_y = apply_gaze_calibration(
+            0.0, 0.0, profile, clamp=False, yaw=0.0, pitch=0.0, eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0
+        )
+        moved_x, moved_y = apply_gaze_calibration(
+            3.0, 0.0, profile, clamp=False, yaw=3.0, pitch=0.0, eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0
+        )
+        self.assertAlmostEqual(base_x, 0.50, delta=0.03)
+        self.assertAlmostEqual(base_y, 0.50, delta=0.03)
+        # Unclamped prediction must remain well-behaved (shift < 0.12 screen units)
+        self.assertLess(abs(moved_x - base_x), 0.12)
+        self.assertLess(abs(moved_y - base_y), 0.12)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,8 @@ class MediaPipeLandmarkTracker(BaseTracker):
         min_face_detection_confidence: float = 0.5,
         min_face_presence_confidence: float = 0.5,
         min_tracking_confidence: float = 0.5,
+        eye_ema_alpha: float = 0.55,
+        blend_ema_alpha: float = 0.50,
     ) -> None:
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions
@@ -143,6 +145,8 @@ class MediaPipeLandmarkTracker(BaseTracker):
 
         self.max_missed_frames: int = max(0, int(max_missed_frames))
         self.fov_deg: float = float(fov_deg)
+        self.eye_ema_alpha: float = min(1.0, max(0.05, float(eye_ema_alpha)))
+        self.blend_ema_alpha: float = min(1.0, max(0.05, float(blend_ema_alpha)))
 
         # Temporal hysteresis & blink-hold state
         self.missed_frames: int = 0
@@ -250,6 +254,7 @@ class MediaPipeLandmarkTracker(BaseTracker):
 
             self._last_pose = None
             self.missed_frames = 0
+            self._has_valid_eye_state = False
             return Pose6DoF(
                 face_detected=False,
                 confidence=0.0,
@@ -316,12 +321,49 @@ class MediaPipeLandmarkTracker(BaseTracker):
                 left_eye_ratio = self._last_valid_left_ratio
                 right_eye_ratio = self._last_valid_right_ratio
             else:
-                eye_gaze_x = float(iris_feats["eye_gaze_x_deg"])
-                eye_gaze_y = float(iris_feats["eye_gaze_y_deg"])
-                blend_gaze_x = float(iris_feats.get("blend_gaze_x", 0.0))
-                blend_gaze_y = float(iris_feats.get("blend_gaze_y", 0.0))
-                left_eye_ratio = iris_feats["left_eye_ratio"]
-                right_eye_ratio = iris_feats["right_eye_ratio"]
+                raw_eye_x = float(iris_feats["eye_gaze_x_deg"])
+                raw_eye_y = float(iris_feats["eye_gaze_y_deg"])
+                raw_blend_x = float(iris_feats.get("blend_gaze_x", 0.0))
+                raw_blend_y = float(iris_feats.get("blend_gaze_y", 0.0))
+                raw_left_ratio = (
+                    float(iris_feats["left_eye_ratio"][0]),
+                    float(iris_feats["left_eye_ratio"][1]),
+                )
+                raw_right_ratio = (
+                    float(iris_feats["right_eye_ratio"][0]),
+                    float(iris_feats["right_eye_ratio"][1]),
+                )
+
+                if not self._has_valid_eye_state:
+                    # First valid frame after init/reset: seed directly (no cold-start lag)
+                    eye_gaze_x = raw_eye_x
+                    eye_gaze_y = raw_eye_y
+                    blend_gaze_x = raw_blend_x
+                    blend_gaze_y = raw_blend_y
+                    left_eye_ratio = raw_left_ratio
+                    right_eye_ratio = raw_right_ratio
+                else:
+                    # Light sub-frame EMA to suppress sub-pixel MediaPipe iris jitter at source
+                    ae = self.eye_ema_alpha
+                    ab = self.blend_ema_alpha
+                    prev_ex, prev_ey = self._last_valid_eye_gaze
+                    prev_bx, prev_by = self._last_valid_blend_gaze
+                    prev_lr = self._last_valid_left_ratio
+                    prev_rr = self._last_valid_right_ratio
+
+                    eye_gaze_x = (1.0 - ae) * prev_ex + ae * raw_eye_x
+                    eye_gaze_y = (1.0 - ae) * prev_ey + ae * raw_eye_y
+                    blend_gaze_x = (1.0 - ab) * prev_bx + ab * raw_blend_x
+                    blend_gaze_y = (1.0 - ab) * prev_by + ab * raw_blend_y
+                    left_eye_ratio = (
+                        (1.0 - ae) * prev_lr[0] + ae * raw_left_ratio[0],
+                        (1.0 - ae) * prev_lr[1] + ae * raw_left_ratio[1],
+                    )
+                    right_eye_ratio = (
+                        (1.0 - ae) * prev_rr[0] + ae * raw_right_ratio[0],
+                        (1.0 - ae) * prev_rr[1] + ae * raw_right_ratio[1],
+                    )
+
                 if not is_blinking:
                     self._last_valid_eye_gaze = (eye_gaze_x, eye_gaze_y)
                     self._last_valid_blend_gaze = (blend_gaze_x, blend_gaze_y)

@@ -7,6 +7,7 @@ Implements the filter equations from ``app/MECHANICS.md`` (decompiled
 from __future__ import annotations
 
 import math
+from collections import deque
 from typing import TYPE_CHECKING, Optional
 
 from app.core.models import Pose6DoF
@@ -224,108 +225,316 @@ class PoseFilterBank:
 
 
 class GazeFixationFilter:
-    """Adaptive fixation/saccade 2D filter for normalized screen gaze coordinates ``[0..1]``.
+    """Two-state Fixation/Saccade 2D filter for normalized screen gaze coordinates ``[0..1]``.
 
-    - During steady fixation (low velocity): applies heavy adaptive steady-state damping
-      plus a gentle anti-jitter hysteresis deadband so the gaze bubble rests completely still.
-    - During fast saccades (> ~3-4% screen jump): high ``beta`` rapidly raises cutoff
-      frequency so the indicator snaps to the new target within a few frames.
+    Pipeline:
+    1. 3-frame rolling median (``deque(maxlen=3)``) on ``sx`` and ``sy`` eliminates
+       single-frame MediaPipe spikes before any state logic.
+    2. Two-state I-DT fixation lock (``LOCKED`` vs ``UNLOCKED``):
+       - ``LOCKED``: holds an anchor with slow time-independent EMA drift (``tau_lock``)
+         and output deadband while gaze stays within ``lock_radius``. Smoothly unlocks
+         after 3 consecutive frames in ``[lock_radius, saccade_radius)`` (pursuit) or
+         immediately after 2 consecutive confirmed frames ``>= saccade_radius`` (saccade).
+       - ``UNLOCKED``: tracks saccades using ``OneEuroFilter`` (``min_cutoff ~ 1.6 Hz``,
+         ``beta ~ 1.8``, ``d_cutoff = 1.5 Hz``) and re-locks after 3 consecutive small
+         steps (``< 0.014`` screen units).
     """
 
     def __init__(
         self,
         smoothing: float = 0.5,
-        base_min_cutoff: float = 0.55,
-        beta: float = 12.0,
-        d_cutoff: float = 1.0,
-        adaptive_exponent: float = 1.6,
-        adaptive_importance: float = 0.78,
-        steady_speed_ref: float = 0.25,
-        base_deadband: float = 0.004,
+        beta: float = 1.8,
+        d_cutoff: float = 1.5,
+        relock_step_threshold: float = 0.014,
+        relock_frames: int = 3,
+        pursuit_confirm_frames: int = 4,
+        saccade_confirm_frames: int = 2,
     ) -> None:
         self._smoothing: float = _clamp(float(smoothing), 0.0, 1.0)
-        self._base_min_cutoff: float = max(0.05, float(base_min_cutoff))
-        self._base_beta: float = max(0.0, float(beta))
+        self._beta: float = max(0.0, float(beta))
         self._d_cutoff: float = max(0.1, float(d_cutoff))
-        self._adaptive_exponent: float = max(0.5, float(adaptive_exponent))
-        self._adaptive_importance: float = _clamp(float(adaptive_importance), 0.0, 0.95)
-        self._steady_speed_ref: float = max(0.01, float(steady_speed_ref))
-        self._base_deadband: float = max(0.0, float(base_deadband))
+        self._relock_step_threshold: float = max(1e-4, float(relock_step_threshold))
+        self._relock_frames: int = max(1, int(relock_frames))
+        self._pursuit_confirm_frames: int = max(1, int(pursuit_confirm_frames))
+        self._saccade_confirm_frames: int = max(1, int(saccade_confirm_frames))
 
-        fc, deadband = self._scaled_params(self._smoothing)
-        self._deadband: float = deadband
+        (
+            self._lock_radius,
+            self._saccade_radius,
+            self._tau_lock,
+            self._deadband,
+            unlocked_fc,
+        ) = self._compute_params(self._smoothing)
+
+        self._med_x: deque[float] = deque(maxlen=3)
+        self._med_y: deque[float] = deque(maxlen=3)
+
         self._fx = OneEuroFilter(
-            min_cutoff=fc,
-            beta=self._base_beta,
+            min_cutoff=unlocked_fc,
+            beta=self._beta,
             d_cutoff=self._d_cutoff,
-            adaptive_exponent=self._adaptive_exponent,
-            adaptive_importance=self._adaptive_importance,
-            steady_speed_ref=self._steady_speed_ref,
+            adaptive_importance=0.0,
         )
         self._fy = OneEuroFilter(
-            min_cutoff=fc,
-            beta=self._base_beta,
+            min_cutoff=unlocked_fc,
+            beta=self._beta,
             d_cutoff=self._d_cutoff,
-            adaptive_exponent=self._adaptive_exponent,
-            adaptive_importance=self._adaptive_importance,
-            steady_speed_ref=self._steady_speed_ref,
+            adaptive_importance=0.0,
         )
+
+        self._locked: bool = True
+        self._anchor_x: Optional[float] = None
+        self._anchor_y: Optional[float] = None
         self._out_x: Optional[float] = None
         self._out_y: Optional[float] = None
+        self._t_prev: Optional[float] = None
+        self._outside_count: int = 0
+        self._outside_dir: Optional[tuple[float, float]] = None
+        self._saccade_count: int = 0
+        self._saccade_dir: Optional[tuple[float, float]] = None
+        self._still_count: int = 0
+        self._frame_count: int = 0
 
-    def _scaled_params(self, smoothing: float) -> tuple[float, float]:
+    @staticmethod
+    def _compute_params(smoothing: float) -> tuple[float, float, float, float, float]:
         s = _clamp(float(smoothing), 0.0, 1.0)
-        # smoothing=0.5 -> 1.0x nominal; 0.0 -> 2.0x cutoff / lighter deadband; 1.0 -> 0.5x cutoff
-        fc_scale = 2.0 ** (1.0 - 2.0 * s)
-        fc = self._base_min_cutoff * fc_scale
-        deadband = self._base_deadband * (0.4 + 1.2 * s)
-        return fc, deadband
+        if s <= 0.5:
+            lock_radius = 0.024 + (0.060 - 0.024) * (s / 0.5)
+            tau_lock = 0.25 + (0.65 - 0.25) * (s / 0.5)
+        else:
+            lock_radius = 0.060 + (0.095 - 0.060) * ((s - 0.5) / 0.5)
+            tau_lock = 0.65 + (1.20 - 0.65) * ((s - 0.5) / 0.5)
+        saccade_radius = lock_radius * 1.45
+        deadband = 0.002 + 0.008 * s
+        unlocked_fc = 1.6 * (2.0 ** (0.5 - s))
+        return lock_radius, saccade_radius, tau_lock, deadband, unlocked_fc
+
+    @staticmethod
+    def _median3(buf: deque[float]) -> float:
+        n = len(buf)
+        if n == 1:
+            return buf[0]
+        if n == 2:
+            return 0.5 * (buf[0] + buf[1])
+        a, b, c = buf[0], buf[1], buf[2]
+        if a > b:
+            a, b = b, a
+        if b > c:
+            b, c = c, b
+        if a > b:
+            a, b = b, a
+        return b
 
     @property
     def smoothing(self) -> float:
         return self._smoothing
 
+    @property
+    def is_locked(self) -> bool:
+        """Whether the filter is currently holding a fixation lock."""
+        return self._locked
+
     def set_smoothing(self, smoothing: float) -> None:
         """Dynamically adjust smoothing ``[0.0..1.0]`` without clearing filter state."""
         self._smoothing = _clamp(float(smoothing), 0.0, 1.0)
-        fc, deadband = self._scaled_params(self._smoothing)
-        self._deadband = deadband
-        self._fx.update_params(min_cutoff=fc)
-        self._fy.update_params(min_cutoff=fc)
+        (
+            self._lock_radius,
+            self._saccade_radius,
+            self._tau_lock,
+            self._deadband,
+            unlocked_fc,
+        ) = self._compute_params(self._smoothing)
+        self._fx.update_params(min_cutoff=unlocked_fc)
+        self._fy.update_params(min_cutoff=unlocked_fc)
 
     def reset(self) -> None:
-        """Reset internal filter and hysteresis state."""
+        """Reset median buffers, fixation lock state, and 1-Euro history."""
+        self._med_x.clear()
+        self._med_y.clear()
         self._fx.reset()
         self._fy.reset()
+        self._locked = True
+        self._anchor_x = None
+        self._anchor_y = None
         self._out_x = None
         self._out_y = None
+        self._t_prev = None
+        self._outside_count = 0
+        self._outside_dir = None
+        self._saccade_count = 0
+        self._saccade_dir = None
+        self._still_count = 0
+        self._frame_count = 0
+
+    def _unlock_at(self, t_prev: float, med_x: float, med_y: float, t_now: float) -> tuple[float, float]:
+        assert self._out_x is not None and self._out_y is not None
+        self._locked = False
+        self._outside_count = 0
+        self._outside_dir = None
+        self._saccade_count = 0
+        self._saccade_dir = None
+        self._still_count = 0
+        # Seed 1-Euro at previous output and previous timestamp so this frame advances cleanly
+        self._fx.reset(x0=self._out_x, t0=t_prev)
+        self._fy.reset(x0=self._out_y, t0=t_prev)
+        nx = self._fx.filter(t_now, med_x)
+        ny = self._fy.filter(t_now, med_y)
+        self._out_x = nx
+        self._out_y = ny
+        self._anchor_x = nx
+        self._anchor_y = ny
+        return (nx, ny)
 
     def filter_point(self, t: float, sx: float, sy: float) -> tuple[float, float]:
         """Filter normalized screen gaze point ``(sx, sy)`` at timestamp ``t``."""
+        t_now = float(t)
         raw_x = float(sx)
         raw_y = float(sy)
-        if not (math.isfinite(raw_x) and math.isfinite(raw_y)):
+        if not (math.isfinite(t_now) and math.isfinite(raw_x) and math.isfinite(raw_y)):
             if self._out_x is not None and self._out_y is not None:
                 return (self._out_x, self._out_y)
             return (0.5, 0.5)
 
-        cand_x = self._fx.filter(t, raw_x)
-        cand_y = self._fy.filter(t, raw_y)
+        if self._t_prev is None or self._out_x is None or self._out_y is None or self._anchor_x is None or self._anchor_y is None:
+            self._med_x.clear()
+            self._med_y.clear()
+            self._med_x.append(raw_x)
+            self._med_y.append(raw_y)
+            self._fx.reset(x0=raw_x, t0=t_now)
+            self._fy.reset(x0=raw_y, t0=t_now)
+            self._locked = True
+            self._anchor_x = raw_x
+            self._anchor_y = raw_y
+            self._out_x = raw_x
+            self._out_y = raw_y
+            self._t_prev = t_now
+            self._outside_count = 0
+            self._outside_dir = None
+            self._saccade_count = 0
+            self._saccade_dir = None
+            self._still_count = 0
+            self._frame_count = 1
+            return (raw_x, raw_y)
 
-        if self._out_x is None or self._out_y is None:
-            self._out_x = cand_x
-            self._out_y = cand_y
+        dt = t_now - self._t_prev
+        if dt <= 1e-6:
             return (self._out_x, self._out_y)
 
-        dist = math.hypot(cand_x - self._out_x, cand_y - self._out_y)
-        if dist < self._deadband:
+        t_prev = self._t_prev
+        self._t_prev = t_now
+
+        # Stage 1: 3-frame rolling median eliminates 1-frame spikes
+        self._med_x.append(raw_x)
+        self._med_y.append(raw_y)
+        med_x = self._median3(self._med_x)
+        med_y = self._median3(self._med_y)
+
+        # Warmup (frames 2..3 while 3-frame median buffer fills): re-anchor to true median
+        if self._frame_count < 3:
+            self._frame_count += 1
+            self._anchor_x = med_x
+            self._anchor_y = med_y
+            self._fx.reset(x0=med_x, t0=t_now)
+            self._fy.reset(x0=med_y, t0=t_now)
+            self._outside_count = 0
+            self._outside_dir = None
+            self._saccade_count = 0
+            self._saccade_dir = None
+            if math.hypot(med_x - self._out_x, med_y - self._out_y) >= self._deadband:
+                self._out_x = med_x
+                self._out_y = med_y
             return (self._out_x, self._out_y)
 
-        self._out_x = cand_x
-        self._out_y = cand_y
-        return (self._out_x, self._out_y)
+        # Stage 2: Two-state fixation lock / saccade tracking with directional coherence
+        if self._locked:
+            raw_dx = raw_x - self._anchor_x
+            raw_dy = raw_y - self._anchor_y
+            raw_dist = math.hypot(raw_dx, raw_dy)
+
+            med_dx = med_x - self._anchor_x
+            med_dy = med_y - self._anchor_y
+            med_dist = math.hypot(med_dx, med_dy)
+
+            if raw_dist >= self._saccade_radius:
+                r_dir = (raw_dx / raw_dist, raw_dy / raw_dist)
+                if (
+                    self._saccade_count > 0
+                    and self._saccade_dir is not None
+                    and (r_dir[0] * self._saccade_dir[0] + r_dir[1] * self._saccade_dir[1]) > 0.5
+                ):
+                    self._saccade_count += 1
+                else:
+                    self._saccade_count = 1
+                self._saccade_dir = r_dir
+            else:
+                self._saccade_count = 0
+                self._saccade_dir = None
+
+            # Confirmed saccade: >= 2 consecutive directionally consistent frames >= saccade_radius
+            if (
+                self._saccade_count >= self._saccade_confirm_frames
+                and med_dist >= self._saccade_radius
+                and self._saccade_dir is not None
+            ):
+                m_dir = (med_dx / med_dist, med_dy / med_dist)
+                if (m_dir[0] * self._saccade_dir[0] + m_dir[1] * self._saccade_dir[1]) > 0.5:
+                    return self._unlock_at(t_prev, med_x, med_y, t_now)
+
+            if med_dist < self._lock_radius:
+                self._outside_count = 0
+                self._outside_dir = None
+                alpha_lock = 1.0 - math.exp(-dt / self._tau_lock)
+                self._anchor_x += alpha_lock * (med_x - self._anchor_x)
+                self._anchor_y += alpha_lock * (med_y - self._anchor_y)
+                if math.hypot(self._anchor_x - self._out_x, self._anchor_y - self._out_y) >= self._deadband:
+                    self._out_x = self._anchor_x
+                    self._out_y = self._anchor_y
+                return (self._out_x, self._out_y)
+
+            # Outside lock_radius: require directionally consistent excursion (dot > 0.5, angle < 60 deg)
+            m_dir = (med_dx / med_dist, med_dy / med_dist)
+            if (
+                self._outside_count > 0
+                and self._outside_dir is not None
+                and (m_dir[0] * self._outside_dir[0] + m_dir[1] * self._outside_dir[1]) > 0.5
+            ):
+                self._outside_count += 1
+            else:
+                self._outside_count = 1
+            self._outside_dir = m_dir
+
+            if self._outside_count >= self._pursuit_confirm_frames:
+                return self._unlock_at(t_prev, med_x, med_y, t_now)
+
+            # Still holding anchor while waiting for confirmation
+            return (self._out_x, self._out_y)
+
+        # UNLOCKED state: responsive 1-Euro tracking for saccade / pursuit
+        prev_x = self._out_x
+        prev_y = self._out_y
+        nx = self._fx.filter(t_now, med_x)
+        ny = self._fy.filter(t_now, med_y)
+        self._out_x = nx
+        self._out_y = ny
+
+        step_dist = math.hypot(nx - prev_x, ny - prev_y)
+        if step_dist < self._relock_step_threshold:
+            self._still_count += 1
+            if self._still_count >= self._relock_frames:
+                self._locked = True
+                self._anchor_x = nx
+                self._anchor_y = ny
+                self._outside_count = 0
+                self._outside_dir = None
+                self._saccade_count = 0
+                self._saccade_dir = None
+                self._still_count = 0
+        else:
+            self._still_count = 0
+
+        return (nx, ny)
 
 
 def create_gaze_screen_filter(smoothing: float = 0.5) -> GazeFixationFilter:
-    """Create a configured ``GazeFixationFilter`` for normalized screen coordinates ``[0..1]``."""
+    """Create a configured 2-state ``GazeFixationFilter`` for normalized screen coordinates ``[0..1]``."""
     return GazeFixationFilter(smoothing=smoothing)

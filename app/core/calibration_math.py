@@ -35,7 +35,7 @@ CALIBRATION_TARGETS_9PT: tuple[tuple[float, float], ...] = (
     (0.90, 0.90),
 )
 
-LOOCV_RIDGE_CANDIDATES: tuple[float, ...] = (0.01, 0.05, 0.2, 0.8, 2.5)
+LOOCV_RIDGE_CANDIDATES: tuple[float, ...] = (0.05, 0.2, 0.8, 2.5, 8.0)
 
 
 def get_calibration_targets(num_points: int = 9) -> list[tuple[float, float]]:
@@ -123,8 +123,29 @@ def _solve_ridge(design: np.ndarray, target: np.ndarray, ridge_alpha: float) -> 
     return weights
 
 
-def _standardize_design(design_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Z-score standardize columns ``1..P-1`` while leaving bias column ``0`` untouched."""
+def _min_feature_stds(model_type: str) -> tuple[float, ...]:
+    """Return minimum std floors per feature column to prevent live noise amplification.
+
+    When a user keeps their head still during calibration, raw ``std(yaw)`` or
+    ``std(pitch)`` can be ~0.1-0.4 deg; flooring ``stds`` prevents dividing by a tiny
+    number and blowing up minor live head motion.
+    """
+    if model_type == "eye_head_poly":
+        return (1.0, 2.0, 2.0, 5.0, 5.0, 0.15, 0.15, 12.0, 12.0, 12.0)
+    if model_type == "eye_head_linear":
+        return (1.0, 2.0, 2.0, 5.0, 5.0, 0.15, 0.15)
+    if model_type == "poly_head":
+        return (1.0, 2.0, 2.0, 5.0, 5.0, 12.0, 12.0, 12.0)
+    if model_type == "linear_head":
+        return (1.0, 2.0, 2.0, 5.0, 5.0)
+    return ()
+
+
+def _standardize_design(
+    design_raw: np.ndarray,
+    min_stds: Optional[Sequence[float]] = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Z-score standardize columns ``1..P-1`` with per-feature std floors (bias col ``0`` untouched)."""
     num_features = design_raw.shape[1]
     means = np.zeros(num_features, dtype=np.float64)
     stds = np.ones(num_features, dtype=np.float64)
@@ -134,8 +155,10 @@ def _standardize_design(design_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray,
         col = design_raw[:, j]
         m = float(np.mean(col))
         s = float(np.std(col))
+        floor = float(min_stds[j]) if (min_stds is not None and j < len(min_stds)) else 1e-6
+        effective_std = max(s, floor)
         means[j] = m
-        stds[j] = s if s > 1e-6 else 1.0
+        stds[j] = effective_std if effective_std > 1e-6 else 1.0
         standardized[:, j] = (col - m) / stds[j]
 
     return standardized, means, stds
@@ -358,7 +381,9 @@ def fit_gaze_calibration(
             model_type = "poly_head" if valid_targets >= 8 else "linear_head"
             phi_raw = _build_features_4tuple(c0_arr, c1_arr, yaw_arr, pitch_arr, model_type)
 
-        phi_std, means, stds = _standardize_design(phi_raw)
+        phi_std, means, stds = _standardize_design(
+            phi_raw, min_stds=_min_feature_stds(model_type)
+        )
 
         if ridge_alpha is None:
             chosen_alpha = _select_ridge_alpha_loocv(
