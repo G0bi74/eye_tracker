@@ -58,6 +58,7 @@ _TARGET_POSITION_NAMES: dict[tuple[float, float], str] = {
 }
 
 _MODEL_LABELS: dict[str, str] = {
+    "eye_vor_linear": "Fizyczny VOR (oko + kompensacja głowy)",
     "eye_head_poly": "Wielomianowy 3D oko+głowa+blendshapes (eye_head_poly)",
     "eye_head_linear": "Liniowy 3D oko+głowa+blendshapes (eye_head_linear)",
     "poly_head": "Wielomianowy z kompensacją głowy (poly_head)",

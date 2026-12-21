@@ -867,6 +867,20 @@ class BeamEyeTrackerApp(QMainWindow):
         s_box.addWidget(self.lbl_ov_smooth)
         g_layout.addLayout(s_box)
 
+        g_layout.addWidget(QLabel("Kompensacja ruchów głowy (VOR):"))
+        vor_pct = max(
+            0, min(150, int(round(self.settings.calibration.head_comp_gain * 100)))
+        )
+        self.sld_vor_gain = QSlider(Qt.Horizontal)
+        self.sld_vor_gain.setRange(0, 150)
+        self.sld_vor_gain.setValue(vor_pct)
+        self.lbl_vor_gain = QLabel(f"{vor_pct}%")
+        self.sld_vor_gain.valueChanged.connect(self.on_vor_gain_changed)
+        v_box = QHBoxLayout()
+        v_box.addWidget(self.sld_vor_gain)
+        v_box.addWidget(self.lbl_vor_gain)
+        g_layout.addLayout(v_box)
+
         gaze_hint = QLabel(
             "Patrz w środek monitora i kliknij, aby skorygować przesunięcie:"
         )
@@ -1216,6 +1230,13 @@ class BeamEyeTrackerApp(QMainWindow):
         self.gaze_overlay.set_appearance(alpha=int(value))
         self._save_settings()
 
+    def on_vor_gain_changed(self, value: int) -> None:
+        clamped = max(0, min(150, int(value)))
+        self.lbl_vor_gain.setText(f"{clamped}%")
+        self.settings.calibration.head_comp_gain = float(clamped) / 100.0
+        self.gaze_overlay.set_calibration_profile(self.settings.calibration)
+        self._save_settings()
+
     def recenter_tracking(self) -> None:
         """Request zero-drift recentering strictly on raw_pose inside CameraWorker."""
         self.camera_worker.request_recenter()
@@ -1314,6 +1335,12 @@ class BeamEyeTrackerApp(QMainWindow):
     @Slot(object)
     def on_calibration_done(self, profile: CalibrationProfile) -> None:
         self.settings.calibration = profile
+        vor_pct = max(0, min(150, int(round(profile.head_comp_gain * 100))))
+        if self.sld_vor_gain.value() != vor_pct:
+            self.sld_vor_gain.blockSignals(True)
+            self.sld_vor_gain.setValue(vor_pct)
+            self.sld_vor_gain.blockSignals(False)
+        self.lbl_vor_gain.setText(f"{vor_pct}%")
         self.gaze_overlay.set_calibration_profile(profile)
         self._sync_calibration_badges()
         self._refresh_gaze_offset_label()

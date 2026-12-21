@@ -44,6 +44,7 @@ VALID_CALIBRATION_MODELS: tuple[str, ...] = (
     "poly_head",
     "eye_head_linear",
     "eye_head_poly",
+    "eye_vor_linear",
 )
 VALID_CALIBRATION_MODES: tuple[str, ...] = ("5pt", "9pt")
 
@@ -192,12 +193,13 @@ class TrackingFrame:
 class CalibrationProfile:
     """Gaze-to-screen calibration model and raw-pose recenter offsets.
 
-    Supports five regression models:
+    Supports six regression models:
     - ``"affine"``: ``sx = ax*gx + bx*gy + cx``, ``sy = ay*gx + by*gy + cy``
     - ``"linear_head"``: 5-feature linear model ``[1, gx, gy, yaw, pitch]``
     - ``"poly_head"``: 8-feature polynomial model ``[1, gx, gy, yaw, pitch, gx^2, gy^2, gx*gy]``
     - ``"eye_head_linear"``: 7-feature model ``[1, ex, ey, yaw, pitch, bx, by]``
     - ``"eye_head_poly"``: 10-feature model ``[1, ex, ey, yaw, pitch, bx, by, ex^2, ey^2, ex*ey]``
+    - ``"eye_vor_linear"``: 5-feature pure-eye model ``[1, ex, ey, bx, by]`` + physical VOR head compensation
     """
 
     ax: float = DEFAULT_GAZE_AX
@@ -227,6 +229,13 @@ class CalibrationProfile:
     # Etap 2.7: quick center-of-gaze offset correction in normalized screen units
     gaze_offset_x: float = 0.0
     gaze_offset_y: float = 0.0
+
+    # Etap 2.8: physical VOR head-motion compensation parameters
+    ref_yaw: float = 0.0
+    ref_pitch: float = 0.0
+    screen_fov_deg_x: float = 50.0
+    screen_fov_deg_y: float = 30.0
+    head_comp_gain: float = 0.85
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize calibration profile to a JSON-compatible dictionary."""
@@ -271,6 +280,11 @@ class CalibrationProfile:
             "target_rmse_deg": float(self.target_rmse_deg),
             "gaze_offset_x": float(self.gaze_offset_x),
             "gaze_offset_y": float(self.gaze_offset_y),
+            "ref_yaw": float(self.ref_yaw),
+            "ref_pitch": float(self.ref_pitch),
+            "screen_fov_deg_x": float(self.screen_fov_deg_x),
+            "screen_fov_deg_y": float(self.screen_fov_deg_y),
+            "head_comp_gain": float(self.head_comp_gain),
         }
 
     @classmethod
@@ -347,4 +361,9 @@ class CalibrationProfile:
             target_rmse_deg=max(0.0, _float("target_rmse_deg", defaults.target_rmse_deg)),
             gaze_offset_x=_float("gaze_offset_x", defaults.gaze_offset_x),
             gaze_offset_y=_float("gaze_offset_y", defaults.gaze_offset_y),
+            ref_yaw=_float("ref_yaw", defaults.ref_yaw),
+            ref_pitch=_float("ref_pitch", defaults.ref_pitch),
+            screen_fov_deg_x=max(10.0, _float("screen_fov_deg_x", defaults.screen_fov_deg_x)),
+            screen_fov_deg_y=max(10.0, _float("screen_fov_deg_y", defaults.screen_fov_deg_y)),
+            head_comp_gain=max(0.0, min(2.0, _float("head_comp_gain", defaults.head_comp_gain))),
         )

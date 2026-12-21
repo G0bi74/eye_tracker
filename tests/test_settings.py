@@ -260,6 +260,58 @@ class TestSettingsStore(unittest.TestCase):
             self.assertAlmostEqual(loaded.calibration.gaze_offset_x, 0.075, places=9)
             self.assertAlmostEqual(loaded.calibration.gaze_offset_y, -0.115, places=9)
 
+    def test_etap28_eye_vor_linear_calibration_roundtrip(self) -> None:
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap28_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            wx = [0.5, 0.16, 0.005, 0.14, -0.002]
+            wy = [0.5, -0.004, 0.19, 0.003, 0.15]
+            means = [0.0, 0.1, -6.8, 0.01, -0.17]
+            stds = [1.0, 12.0, 1.8, 0.38, 0.11]
+
+            cal = CalibrationProfile(
+                ax=0.014,
+                bx=0.0003,
+                cx=0.50,
+                ay=-0.0002,
+                by=0.032,
+                cy=0.50,
+                rmse_norm=0.015,
+                rmse_deg=0.68,
+                target_rmse_norm=0.009,
+                target_rmse_deg=0.41,
+                point_count=9,
+                calibrated=True,
+                model_type="eye_vor_linear",
+                calibration_mode="9pt",
+                feature_weights_x=wx,
+                feature_weights_y=wy,
+                feature_means=means,
+                feature_stds=stds,
+                ref_yaw=-6.25,
+                ref_pitch=5.75,
+                screen_fov_deg_x=52.0,
+                screen_fov_deg_y=31.0,
+                head_comp_gain=0.95,
+            )
+
+            store.save(AppSettings(calibration=cal))
+            loaded = store.load()
+
+            self.assertEqual(loaded.calibration.model_type, "eye_vor_linear")
+            self.assertEqual(loaded.calibration.calibration_mode, "9pt")
+            self.assertEqual(loaded.calibration.feature_weights_x, wx)
+            self.assertEqual(loaded.calibration.feature_weights_y, wy)
+            self.assertEqual(loaded.calibration.feature_means, means)
+            self.assertEqual(loaded.calibration.feature_stds, stds)
+            self.assertAlmostEqual(loaded.calibration.ref_yaw, -6.25, places=9)
+            self.assertAlmostEqual(loaded.calibration.ref_pitch, 5.75, places=9)
+            self.assertAlmostEqual(loaded.calibration.screen_fov_deg_x, 52.0, places=9)
+            self.assertAlmostEqual(loaded.calibration.screen_fov_deg_y, 31.0, places=9)
+            self.assertAlmostEqual(loaded.calibration.head_comp_gain, 0.95, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

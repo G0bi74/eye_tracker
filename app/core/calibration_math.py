@@ -142,8 +142,11 @@ def _min_feature_stds(model_type: str) -> tuple[float, ...]:
     Uses large floors (``>= 5.0`` deg) for head yaw/pitch so a stationary head during
     calibration never amplifies live head micro-motion, while keeping small floors
     (``0.25`` deg / ``0.02`` blend) for eye signals so natural narrow vertical eye range
-    is never penalized away onto cross-axis head channels.
+    is never penalized away onto cross-axis channels.
     """
+    if model_type == "eye_vor_linear":
+        # [1, ex, ey, bx, by]
+        return (1.0, 0.25, 0.25, 0.02, 0.02)
     if model_type == "eye_head_poly":
         return (1.0, 0.25, 0.25, 5.0, 5.0, 0.02, 0.02, 12.0, 12.0, 12.0)
     if model_type == "eye_head_linear":
@@ -156,12 +159,19 @@ def _min_feature_stds(model_type: str) -> tuple[float, ...]:
 
 
 def _axis_ridge_multipliers(model_type: str, axis: str) -> tuple[float, ...]:
-    """Return per-feature ridge penalty multipliers with 10x cross-axis head damping.
+    """Return per-feature ridge penalty multipliers with cross-axis damping.
 
-    - Horizontal screen axis (``"x"``): normal penalty on ``yaw`` (1x), 10x penalty on ``pitch``.
-    - Vertical screen axis (``"y"``): normal penalty on ``pitch`` (1x), 10x penalty on ``yaw``.
+    - ``eye_vor_linear`` (``[1, ex, ey, bx, by]``): 5x penalty on cross-axis eye channels
+      (``ey``/``by`` in X equation; ``ex``/``bx`` in Y equation).
+    - Head-coupled models: 10x penalty on cross-axis head rotation (``pitch`` in X, ``yaw`` in Y).
     """
     is_x = axis == "x"
+    if model_type == "eye_vor_linear":
+        # [1, ex, ey, bx, by]
+        if is_x:
+            return (0.0, 1.0, 5.0, 1.0, 5.0)
+        return (0.0, 5.0, 1.0, 5.0, 1.0)
+
     yaw_mult = 1.0 if is_x else 10.0
     pitch_mult = 10.0 if is_x else 1.0
 
@@ -258,6 +268,16 @@ def _build_features_4tuple(
     return np.column_stack((ones, gx, gy, yaw, pitch))
 
 
+def _build_features_eye_only(
+    ex: np.ndarray,
+    ey: np.ndarray,
+    bx: np.ndarray,
+    by: np.ndarray,
+) -> np.ndarray:
+    ones = np.ones_like(ex)
+    return np.column_stack((ones, ex, ey, bx, by))
+
+
 def _build_features_6tuple(
     ex: np.ndarray,
     ey: np.ndarray,
@@ -320,6 +340,7 @@ def fit_gaze_calibration(
     recenter_offsets: Optional[dict[str, float]] = None,
     ridge_alpha: Optional[float] = None,
     mad_z_thresh: float = 2.8,
+    head_comp_gain: float = 0.85,
 ) -> CalibrationProfile:
     """Fit gaze-to-screen calibration model from per-target samples.
 
@@ -412,18 +433,87 @@ def fit_gaze_calibration(
     fov_y = float(screen_fov_deg_y)
     calibration_mode = "9pt" if valid_targets >= 8 else "5pt"
 
-    # Standardized anisotropic ridge models (6-tuple eye+head+blend or 4-tuple gaze+head)
+    # Standardized anisotropic ridge models:
+    # - 6-tuple (eye_x, eye_y, yaw, pitch, blend_x, blend_y): physical VOR model (eye_vor_linear)
+    # - 4-tuple (gx, gy, yaw, pitch): poly_head / linear_head
     if has_head_pose and valid_targets >= 4:
         if has_blend_channels:
-            # Always use stable linear 7-feature model for 6-tuples (both 5pt & 9pt)
-            # to prevent uncentered quadratic extrapolation on live eye/head drift.
-            model_type = "eye_head_linear"
-            phi_raw = _build_features_6tuple(
-                c0_arr, c1_arr, yaw_arr, pitch_arr, bx_arr, by_arr, model_type
+            model_type = "eye_vor_linear"
+            safe_fov_x = max(10.0, fov_x)
+            safe_fov_y = max(10.0, fov_y)
+            gain = max(0.0, min(2.0, float(head_comp_gain)))
+            ref_yaw = float(np.median(yaw_arr))
+            ref_pitch = float(np.median(pitch_arr))
+
+            # Physical VOR head rotation contribution (+yaw right -> +sx, +pitch up -> -sy)
+            sx_head = gain * (yaw_arr - ref_yaw) / safe_fov_x
+            sy_head = -gain * (pitch_arr - ref_pitch) / safe_fov_y
+            sx_eye_target = sx_arr - sx_head
+            sy_eye_target = sy_arr - sy_head
+
+            phi_raw = _build_features_eye_only(c0_arr, c1_arr, bx_arr, by_arr)
+            phi_std, means, stds = _standardize_design(
+                phi_raw, min_stds=_min_feature_stds(model_type)
             )
-        else:
-            model_type = "poly_head" if valid_targets >= 8 else "linear_head"
-            phi_raw = _build_features_4tuple(c0_arr, c1_arr, yaw_arr, pitch_arr, model_type)
+            mults_x = _axis_ridge_multipliers(model_type, "x")
+            mults_y = _axis_ridge_multipliers(model_type, "y")
+
+            if ridge_alpha is None:
+                alpha_x = _select_ridge_alpha_loocv_1d(
+                    phi_std, sx_eye_target, target_ids, valid_targets, penalty_multipliers=mults_x
+                )
+                alpha_y = _select_ridge_alpha_loocv_1d(
+                    phi_std, sy_eye_target, target_ids, valid_targets, penalty_multipliers=mults_y
+                )
+            else:
+                alpha_x = max(0.0, float(ridge_alpha))
+                alpha_y = alpha_x
+
+            w_x = _solve_ridge(phi_std, sx_eye_target, alpha_x, penalty_multipliers=mults_x)
+            w_y = _solve_ridge(phi_std, sy_eye_target, alpha_y, penalty_multipliers=mults_y)
+
+            pred_x = (phi_std @ w_x) + sx_head
+            pred_y = (phi_std @ w_y) + sy_head
+            rmse_norm, rmse_deg, target_rmse_norm, target_rmse_deg = _compute_rmse_metrics(
+                pred_x, pred_y, sx_arr, sy_arr, target_ids, target_coords, fov_x, fov_y
+            )
+
+            ax_lin = float(w_x[1] / stds[1])
+            bx_lin = float(w_x[2] / stds[2])
+            cx_lin = float(w_x[0] - ax_lin * means[1] - bx_lin * means[2])
+            ay_lin = float(w_y[1] / stds[1])
+            by_lin = float(w_y[2] / stds[2])
+            cy_lin = float(w_y[0] - ay_lin * means[1] - by_lin * means[2])
+
+            return CalibrationProfile(
+                ax=ax_lin,
+                bx=bx_lin,
+                cx=cx_lin,
+                ay=ay_lin,
+                by=by_lin,
+                cy=cy_lin,
+                rmse_norm=rmse_norm,
+                rmse_deg=rmse_deg,
+                point_count=valid_targets,
+                calibrated=True,
+                recenter_offsets=offsets,
+                model_type=model_type,
+                calibration_mode=calibration_mode,
+                feature_weights_x=[float(v) for v in w_x],
+                feature_weights_y=[float(v) for v in w_y],
+                feature_means=[float(v) for v in means],
+                feature_stds=[float(v) for v in stds],
+                target_rmse_norm=target_rmse_norm,
+                target_rmse_deg=target_rmse_deg,
+                ref_yaw=ref_yaw,
+                ref_pitch=ref_pitch,
+                screen_fov_deg_x=safe_fov_x,
+                screen_fov_deg_y=safe_fov_y,
+                head_comp_gain=gain,
+            )
+
+        model_type = "poly_head" if valid_targets >= 8 else "linear_head"
+        phi_raw = _build_features_4tuple(c0_arr, c1_arr, yaw_arr, pitch_arr, model_type)
 
         phi_std, means, stds = _standardize_design(
             phi_raw, min_stds=_min_feature_stds(model_type)
@@ -579,7 +669,9 @@ def apply_gaze_calibration(
     wy = prof.feature_weights_y
 
     if wx is not None and wy is not None:
-        if prof.model_type == "eye_head_poly" and len(wx) == 10 and len(wy) == 10:
+        if prof.model_type == "eye_vor_linear" and len(wx) == 5 and len(wy) == 5:
+            feats = (1.0, ex, ey, bx, by)
+        elif prof.model_type == "eye_head_poly" and len(wx) == 10 and len(wy) == 10:
             feats = (1.0, ex, ey, yaw_f, pitch_f, bx, by, ex * ex, ey * ey, ex * ey)
         elif prof.model_type == "eye_head_linear" and len(wx) == 7 and len(wy) == 7:
             feats = (1.0, ex, ey, yaw_f, pitch_f, bx, by)
@@ -606,6 +698,13 @@ def apply_gaze_calibration(
 
         sx = sum(w * f for w, f in zip(wx, eval_feats))
         sy = sum(w * f for w, f in zip(wy, eval_feats))
+
+        if prof.model_type == "eye_vor_linear":
+            gain = float(prof.head_comp_gain)
+            fov_x = max(10.0, float(prof.screen_fov_deg_x))
+            fov_y = max(10.0, float(prof.screen_fov_deg_y))
+            sx += gain * (yaw_f - float(prof.ref_yaw)) / fov_x
+            sy -= gain * (pitch_f - float(prof.ref_pitch)) / fov_y
     else:
         sx = prof.ax * gx + prof.bx * gy + prof.cx
         sy = prof.ay * gx + prof.by * gy + prof.cy

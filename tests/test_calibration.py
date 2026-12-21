@@ -367,22 +367,23 @@ class TestCalibrationMath(unittest.TestCase):
         self.assertEqual(reject_outliers_mad(small), small)
         self.assertGreaterEqual(len(reject_outliers_mad(mixed, z_thresh=0.5)), 3)
 
-    def test_nine_point_eye_head_poly_loocv_generalizes_to_unseen_points(self) -> None:
-        """9-point 6-tuple eye_head_poly with z-score standardization, MAD rejection, and LOOCV ridge."""
+    def test_nine_point_eye_vor_linear_loocv_generalizes_to_unseen_points(self) -> None:
+        """9-point 6-tuple eye_vor_linear with z-score standardization, MAD rejection, and LOOCV ridge."""
         targets = get_calibration_targets(9)
+        fov_x, fov_y = 50.0, 30.0
+        gain = 0.85
         rng = np.random.default_rng(2505)
 
-        # Realistic coupled eye + blendshape + head + quadratic ground truth:
-        #   sx = 0.50 + 0.011*ex + 0.004*yaw + 0.12*bx + 0.000025*ex^2   (bx ~= ex/35)
-        #   sy = 0.50 + 0.014*ey - 0.005*pitch + 0.14*by + 0.000020*ey^2 (by ~= ey/25)
+        # Physical VOR + coupled eye/blendshape ground truth:
+        #   sx = 0.50 + (0.6*ex + 0.4*bx*35)/fov_x + gain*(yaw - ref_yaw)/fov_x
+        #   sy = 0.50 + (0.35*ey + 0.65*by*25)/fov_y - gain*(pitch - ref_pitch)/fov_y
+        ref_yaw, ref_pitch = 2.0, -1.5
+
         def _synth_6tuple(sx: float, sy: float, yaw: float, pitch: float) -> tuple[float, float, float, float]:
-            ex = (sx - 0.50 - 0.004 * yaw) / (0.011 + 0.12 / 35.0)
-            ey = (sy - 0.50 + 0.005 * pitch) / (0.014 + 0.14 / 25.0)
-            for _ in range(5):
-                bx = max(-1.0, min(1.0, ex / 35.0))
-                by = max(-1.0, min(1.0, ey / 25.0))
-                ex = (sx - 0.50 - 0.004 * yaw - 0.12 * bx - 0.000025 * ex * ex) / 0.011
-                ey = (sy - 0.50 + 0.005 * pitch - 0.14 * by - 0.000020 * ey * ey) / 0.014
+            sx_head = gain * (yaw - ref_yaw) / fov_x
+            sy_head = -gain * (pitch - ref_pitch) / fov_y
+            ex = (sx - 0.50 - sx_head) * fov_x
+            ey = (sy - 0.50 - sy_head) * fov_y
             bx = max(-1.0, min(1.0, ex / 35.0))
             by = max(-1.0, min(1.0, ey / 25.0))
             return (ex, ey, bx, by)
@@ -392,10 +393,10 @@ class TestCalibrationMath(unittest.TestCase):
             samples: list[tuple[float, float, float, float, float, float]] = []
             # 6 initial saccade transition outliers (dropped by trim_ratio=0.20)
             for _ in range(6):
-                samples.append((70.0, -60.0, 0.0, 0.0, 1.0, -1.0))
+                samples.append((70.0, -60.0, ref_yaw, ref_pitch, 1.0, -1.0))
             for i in range(26):
-                yaw = float(rng.uniform(-12.0, 12.0))
-                pitch = float(rng.uniform(-8.0, 8.0))
+                yaw = ref_yaw + float(rng.uniform(-4.0, 4.0))
+                pitch = ref_pitch + float(rng.uniform(-3.0, 3.0))
                 ex0, ey0, bx0, by0 = _synth_6tuple(sx, sy, yaw, pitch)
                 if i in (5, 17):
                     # Inject 2 mid-fixation blink/glitch outliers to verify MAD rejection
@@ -414,28 +415,38 @@ class TestCalibrationMath(unittest.TestCase):
             dataset[(sx, sy)] = samples
 
         # ridge_alpha=None activates per-axis Leave-One-Target-Out CV
-        profile = fit_gaze_calibration(dataset, trim_ratio=0.20, ridge_alpha=None)
+        profile = fit_gaze_calibration(
+            dataset,
+            trim_ratio=0.20,
+            screen_fov_deg_x=fov_x,
+            screen_fov_deg_y=fov_y,
+            ridge_alpha=None,
+            head_comp_gain=gain,
+        )
 
         self.assertTrue(profile.calibrated)
-        self.assertEqual(profile.model_type, "eye_head_linear")
+        self.assertEqual(profile.model_type, "eye_vor_linear")
         self.assertEqual(profile.calibration_mode, "9pt")
         self.assertEqual(profile.point_count, 9)
-        self.assertEqual(len(profile.feature_weights_x or []), 7)
-        self.assertEqual(len(profile.feature_weights_y or []), 7)
-        self.assertEqual(len(profile.feature_means or []), 7)
-        self.assertEqual(len(profile.feature_stds or []), 7)
+        self.assertEqual(len(profile.feature_weights_x or []), 5)
+        self.assertEqual(len(profile.feature_weights_y or []), 5)
+        self.assertEqual(len(profile.feature_means or []), 5)
+        self.assertEqual(len(profile.feature_stds or []), 5)
+        self.assertAlmostEqual(profile.ref_yaw, ref_yaw, delta=1.0)
+        self.assertAlmostEqual(profile.ref_pitch, ref_pitch, delta=1.0)
+        self.assertAlmostEqual(profile.head_comp_gain, gain, places=6)
         self.assertGreater(profile.target_rmse_norm, 0.0)
         self.assertLess(profile.target_rmse_norm, 0.025)
         self.assertGreater(profile.target_rmse_deg, 0.0)
 
         # Evaluate generalization on UNSEEN screen points under non-zero head rotations
         unseen_points = [
-            (0.30, 0.30, 9.0, -5.0),
-            (0.70, 0.30, -8.0, 4.0),
-            (0.30, 0.70, -6.0, -6.0),
-            (0.70, 0.70, 10.0, 6.0),
-            (0.25, 0.50, 5.0, 0.0),
-            (0.75, 0.50, -5.0, 3.0),
+            (0.30, 0.30, ref_yaw + 7.0, ref_pitch - 4.0),
+            (0.70, 0.30, ref_yaw - 6.0, ref_pitch + 3.0),
+            (0.30, 0.70, ref_yaw - 5.0, ref_pitch - 5.0),
+            (0.70, 0.70, ref_yaw + 8.0, ref_pitch + 4.0),
+            (0.25, 0.50, ref_yaw + 4.0, ref_pitch),
+            (0.75, 0.50, ref_yaw - 4.0, ref_pitch + 2.0),
         ]
         for sx, sy, yaw, pitch in unseen_points:
             ex0, ey0, bx0, by0 = _synth_6tuple(sx, sy, yaw, pitch)
@@ -454,7 +465,23 @@ class TestCalibrationMath(unittest.TestCase):
             err = math.hypot(pred_x - sx, pred_y - sy)
             self.assertLess(err, 0.03, f"Unseen target ({sx}, {sy}) error {err:.4f} >= 0.03")
 
-        # Backwards compatibility: saved legacy 10-feature eye_head_poly profile still evaluates cleanly
+        # Backwards compatibility: saved legacy eye_head_linear (7) & eye_head_poly (10) profiles still evaluate
+        legacy_linear = CalibrationProfile(
+            model_type="eye_head_linear",
+            calibration_mode="9pt",
+            calibrated=True,
+            point_count=9,
+            feature_weights_x=[0.5, 0.2, 0.0, 0.05, 0.0, 0.0, 0.0],
+            feature_weights_y=[0.5, 0.0, 0.2, 0.0, -0.05, 0.0, 0.0],
+            feature_means=[0.0] * 7,
+            feature_stds=[1.0, 10.0, 10.0, 5.0, 5.0, 0.5, 0.5],
+        )
+        llx, lly = apply_gaze_calibration(
+            10.0, -10.0, legacy_linear, clamp=False, yaw=5.0, pitch=-5.0, eye_x=10.0, eye_y=-10.0
+        )
+        self.assertAlmostEqual(llx, 0.5 + 0.2 + 0.05, places=9)
+        self.assertAlmostEqual(lly, 0.5 - 0.2 + 0.05, places=9)
+
         legacy_poly = CalibrationProfile(
             model_type="eye_head_poly",
             calibration_mode="9pt",
@@ -494,24 +521,24 @@ class TestCalibrationMath(unittest.TestCase):
 
         profile = fit_gaze_calibration(dataset, trim_ratio=0.20, ridge_alpha=None)
         self.assertTrue(profile.calibrated)
-        self.assertEqual(profile.model_type, "eye_head_linear")
-        self.assertIsNotNone(profile.feature_stds)
-        # Yaw (index 3) and pitch (index 4) stds must be floored at >= 5.0 deg
-        self.assertGreaterEqual(profile.feature_stds[3], 5.0)
-        self.assertGreaterEqual(profile.feature_stds[4], 5.0)
+        self.assertEqual(profile.model_type, "eye_vor_linear")
+        self.assertEqual(len(profile.feature_weights_x or []), 5)
+        self.assertEqual(len(profile.feature_stds or []), 5)
 
-        # Baseline center gaze vs live +3 deg yaw shift must stay stable (no explosion)
+        # Baseline center gaze vs live +3 deg yaw shift produces bounded physical VOR shift (zero blow-up)
         base_x, base_y = apply_gaze_calibration(
-            0.0, 0.0, profile, clamp=False, yaw=0.0, pitch=0.0, eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0
+            0.0, 0.0, profile, clamp=False, yaw=profile.ref_yaw, pitch=profile.ref_pitch,
+            eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0,
         )
         moved_x, moved_y = apply_gaze_calibration(
-            3.0, 0.0, profile, clamp=False, yaw=3.0, pitch=0.0, eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0
+            3.0, 0.0, profile, clamp=False, yaw=profile.ref_yaw + 3.0, pitch=profile.ref_pitch,
+            eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0,
         )
         self.assertAlmostEqual(base_x, 0.50, delta=0.03)
         self.assertAlmostEqual(base_y, 0.50, delta=0.03)
-        # Unclamped prediction must remain well-behaved (shift < 0.12 screen units)
-        self.assertLess(abs(moved_x - base_x), 0.12)
-        self.assertLess(abs(moved_y - base_y), 0.12)
+        # Exact physical VOR shift = 0.85 * 3.0 / 50.0 = 0.051 on X, and 0.0 on Y
+        self.assertAlmostEqual(moved_x - base_x, 0.85 * 3.0 / 50.0, places=6)
+        self.assertAlmostEqual(moved_y - base_y, 0.0, places=9)
 
     def test_side_mounted_camera_vertical_stability_no_upward_drift(self) -> None:
         """Regression test for right-mounted camera (yaw~-16, narrow vertical ey~-7): no upward runaway."""
@@ -520,10 +547,8 @@ class TestCalibrationMath(unittest.TestCase):
 
         dataset: dict[tuple[float, float], list[tuple[float, float, float, float, float, float]]] = {}
         for sx, sy in targets:
-            # Horizontal spans ~+-14 deg (std ~ 11 deg), bx spans ~+-0.55 (std ~ 0.45)
             ex_base = (sx - 0.50) / 0.028
             bx_base = (sx - 0.50) / 0.72
-            # Vertical has realistic narrow range around ey=-7.2 deg (std ~ 1.2 deg), by std ~ 0.08
             ey_base = -7.2 + (sy - 0.50) / 0.26
             by_base = -0.18 + (sy - 0.50) / 4.0
 
@@ -540,15 +565,12 @@ class TestCalibrationMath(unittest.TestCase):
 
         profile = fit_gaze_calibration(dataset, trim_ratio=0.20, ridge_alpha=None)
         self.assertTrue(profile.calibrated)
-        self.assertEqual(profile.model_type, "eye_head_linear")
+        self.assertEqual(profile.model_type, "eye_vor_linear")
         self.assertEqual(profile.calibration_mode, "9pt")
-        self.assertIsNotNone(profile.feature_weights_y)
+        self.assertAlmostEqual(profile.ref_yaw, -16.3, delta=0.5)
 
-        # 1) Cross-axis head yaw must NOT hijack vertical screen prediction sy
-        self.assertLess(abs(profile.feature_weights_y[3]), 0.05)
-
-        # 2) Looking at center (0.5, 0.5) with live yaw shift (-16.3 -> -21.3) and slight ey drop (-7.2 -> -8.2)
-        #    must stay near center [0.35, 0.65] rather than running away to the top edge (0.0)
+        # Looking at center (0.5, 0.5) with live yaw shift (-16.3 -> -21.3) and slight ey drop (-7.2 -> -8.2)
+        # must stay near center [0.35, 0.65] (zero cross-axis yaw-to-Y coupling!)
         _sx_pred, sy_pred = apply_gaze_calibration(
             0.0,
             -8.2,
@@ -563,6 +585,82 @@ class TestCalibrationMath(unittest.TestCase):
         )
         self.assertGreaterEqual(sy_pred, 0.35)
         self.assertLessEqual(sy_pred, 0.65)
+
+    def test_vor_head_nod_and_turn_keeps_gaze_pinned(self) -> None:
+        """Physical VOR test: nodding +-6 deg or turning +-8 deg while fixating center keeps gaze pinned."""
+        targets = get_calibration_targets(9)
+        fov_x, fov_y = 50.0, 30.0
+        cal_yaw, cal_pitch = -6.0, 6.0
+        rng = np.random.default_rng(2808)
+
+        dataset: dict[tuple[float, float], list[tuple[float, float, float, float, float, float]]] = {}
+        for sx, sy in targets:
+            samples: list[tuple[float, float, float, float, float, float]] = []
+            for _ in range(28):
+                # Stationary head during calibration (std ~ 0.3 deg, matching real user session)
+                dyaw = float(rng.normal(0.0, 0.30))
+                dpitch = float(rng.normal(0.0, 0.30))
+                yaw = cal_yaw + dyaw
+                pitch = cal_pitch + dpitch
+                # Physical VOR: eye angle in head offsets small head jitter
+                ex = (sx - 0.50) * fov_x - dyaw + float(rng.normal(0.0, 0.25))
+                ey = (sy - 0.50) * fov_y + dpitch + float(rng.normal(0.0, 0.20))
+                bx = max(-1.0, min(1.0, ex / 35.0 + float(rng.normal(0.0, 0.01))))
+                by = max(-1.0, min(1.0, ey / 25.0 + float(rng.normal(0.0, 0.01))))
+                samples.append((ex, ey, yaw, pitch, bx, by))
+            dataset[(sx, sy)] = samples
+
+        profile = fit_gaze_calibration(
+            dataset,
+            trim_ratio=0.20,
+            screen_fov_deg_x=fov_x,
+            screen_fov_deg_y=fov_y,
+            head_comp_gain=0.85,
+        )
+        self.assertEqual(profile.model_type, "eye_vor_linear")
+        self.assertAlmostEqual(profile.ref_yaw, cal_yaw, delta=0.5)
+        self.assertAlmostEqual(profile.ref_pitch, cal_pitch, delta=0.5)
+
+        # 1) Head nod down (-6 deg) and tilt up (+6 deg) while fixating center (0.5, 0.5):
+        #    eyes counter-rotate via VOR (delta_ey = +delta_pitch, delta_by = delta_pitch / 25.0)
+        for dpitch in (-6.0, 6.0):
+            with self.subTest(dpitch=dpitch):
+                ey = dpitch
+                by = dpitch / 25.0
+                _sx, sy = apply_gaze_calibration(
+                    0.0, ey - (cal_pitch + dpitch), profile, clamp=False,
+                    yaw=cal_yaw, pitch=cal_pitch + dpitch,
+                    eye_x=0.0, eye_y=ey, blend_x=0.0, blend_y=by,
+                )
+                self.assertGreaterEqual(sy, 0.42)
+                self.assertLessEqual(sy, 0.58)
+
+        # 2) Head turn left (-8 deg) and right (+8 deg) while fixating center (0.5, 0.5):
+        #    eyes counter-rotate via VOR (delta_ex = -delta_yaw, delta_bx = -delta_yaw / 35.0)
+        for dyaw in (-8.0, 8.0):
+            with self.subTest(dyaw=dyaw):
+                ex = -dyaw
+                bx = -dyaw / 35.0
+                sx, _sy = apply_gaze_calibration(
+                    ex + (cal_yaw + dyaw), 0.0, profile, clamp=False,
+                    yaw=cal_yaw + dyaw, pitch=cal_pitch,
+                    eye_x=ex, eye_y=0.0, blend_x=bx, blend_y=0.0,
+                )
+                self.assertGreaterEqual(sx, 0.42)
+                self.assertLessEqual(sx, 0.58)
+
+        # 3) Setting head_comp_gain = 0.0 disables head compensation completely
+        profile.head_comp_gain = 0.0
+        sx0, sy0 = apply_gaze_calibration(
+            0.0, 0.0, profile, clamp=False,
+            yaw=cal_yaw, pitch=cal_pitch, eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0,
+        )
+        sx1, sy1 = apply_gaze_calibration(
+            0.0, 0.0, profile, clamp=False,
+            yaw=cal_yaw + 15.0, pitch=cal_pitch - 12.0, eye_x=0.0, eye_y=0.0, blend_x=0.0, blend_y=0.0,
+        )
+        self.assertAlmostEqual(sx1, sx0, places=9)
+        self.assertAlmostEqual(sy1, sy0, places=9)
 
     def test_gaze_offset_correction_in_apply_gaze_calibration(self) -> None:
         base_prof = CalibrationProfile(calibrated=True)
