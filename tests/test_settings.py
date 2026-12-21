@@ -7,7 +7,13 @@ import unittest
 from pathlib import Path
 
 from app.config.mechanics_loader import load_mechanics
-from app.config.settings_store import AppSettings, SettingsStore, load_settings, save_settings
+from app.config.settings_store import (
+    DEFAULT_HOTKEYS,
+    AppSettings,
+    SettingsStore,
+    load_settings,
+    save_settings,
+)
 from app.core.models import CalibrationProfile
 
 
@@ -365,6 +371,59 @@ class TestSettingsStore(unittest.TestCase):
             self.assertAlmostEqual(clamped.head_comp_gain_y, 3.5, places=9)
             self.assertAlmostEqual(clamped.effective_head_comp_gain_x(), 0.0, places=9)
             self.assertAlmostEqual(clamped.effective_head_comp_gain_y(), 3.5, places=9)
+
+    def test_etap3_gaming_tray_hotkeys_and_performance_roundtrip(self) -> None:
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap3_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            custom_hotkeys = {
+                "recenter_6dof": "Ctrl+F12",
+                "recenter_gaze": "Alt+G",
+                "toggle_pause": "F9",
+                "toggle_overlay": "Ctrl+Shift+O",
+            }
+            settings = AppSettings(
+                freetrack_enabled=True,
+                minimize_to_tray=True,
+                performance_profile="gaming",
+                low_latency_mode=True,
+                hotkeys=custom_hotkeys,
+            )
+            store.save(settings)
+            loaded = store.load()
+
+            self.assertIs(loaded.freetrack_enabled, True)
+            self.assertIs(loaded.minimize_to_tray, True)
+            self.assertEqual(loaded.performance_profile, "gaming")
+            self.assertIs(loaded.low_latency_mode, True)
+            self.assertEqual(loaded.hotkeys, custom_hotkeys)
+            # No Windows autostart field on AppSettings
+            self.assertFalse(hasattr(loaded, "autostart"))
+            self.assertFalse(hasattr(loaded, "start_with_windows"))
+
+        # Performance profile validation ("eco", "balanced", "gaming", invalid -> "balanced")
+        for valid_prof in ("eco", "balanced", "gaming"):
+            s = AppSettings.from_dict({"performance_profile": valid_prof}, mechanics=mechanics)
+            self.assertEqual(s.performance_profile, valid_prof)
+
+        sanitized = AppSettings.from_dict(
+            {
+                "performance_profile": "turbo_invalid",
+                "hotkeys": {
+                    "recenter_6dof": "F8",
+                    "toggle_pause": "   ",
+                },
+            },
+            mechanics=mechanics,
+        )
+        self.assertEqual(sanitized.performance_profile, "balanced")
+        self.assertEqual(sanitized.hotkeys["recenter_6dof"], "F8")
+        # Missing or empty hotkey entries are auto-filled from DEFAULT_HOTKEYS
+        self.assertEqual(sanitized.hotkeys["recenter_gaze"], DEFAULT_HOTKEYS["recenter_gaze"])
+        self.assertEqual(sanitized.hotkeys["toggle_pause"], DEFAULT_HOTKEYS["toggle_pause"])
+        self.assertEqual(sanitized.hotkeys["toggle_overlay"], DEFAULT_HOTKEYS["toggle_overlay"])
 
 
 if __name__ == "__main__":

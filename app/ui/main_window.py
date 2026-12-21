@@ -2,8 +2,10 @@
 
 Preserves the dark Polish UI theme and tab architecture while routing all
 camera and tracker access through ``CameraWorker``, persisting ``AppSettings``
-via ``SettingsStore``, and exposing Etap 2 3D tracking, mount compensation,
-5/9-point calibration, and multi-monitor selection controls.
+via ``SettingsStore``, and exposing Etap 2/3 3D tracking, mount compensation,
+5/9-point calibration + VOR, multi-monitor gaze overlay, OpenTrack UDP +
+FreeTrack 2.0 SHM outputs, Win32 global hotkeys, performance profiles, and
+system tray integration.
 """
 
 from __future__ import annotations
@@ -11,8 +13,18 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, Slot
-from PySide6.QtGui import QImage, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, Qt, QTimer, Slot
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -21,14 +33,17 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QKeySequenceEdit,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QSystemTrayIcon,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -36,13 +51,17 @@ from PySide6.QtWidgets import (
 
 from app.config.mechanics_loader import MechanicsConfig, load_mechanics
 from app.config.settings_store import (
+    VALID_PERFORMANCE_PROFILES,
     VALID_TRACKER_BACKENDS,
     AppSettings,
     SettingsStore,
+    default_hotkeys,
 )
 from app.core.calibration_math import apply_gaze_calibration
 from app.core.models import CalibrationProfile, Pose6DoF
+from app.outputs.freetrack_shm import FreeTrackBroadcaster
 from app.outputs.opentrack_udp import OpenTrackBroadcaster
+from app.system.global_hotkeys import GlobalHotkeyManager
 from app.tracking.camera_worker import CameraWorker, tracker_display_label
 from app.ui.calibration_wizard import (
     CalibrationWizard,
@@ -52,6 +71,35 @@ from app.ui.calibration_wizard import (
 )
 from app.ui.gaze_overlay import GazeOverlayWindow
 from app.ui.widgets import HeadOrientationGizmo, VideoPreviewWidget
+
+
+def _create_tray_icon() -> QIcon:
+    """Render a crisp dark/violet/turquoise eye icon programmatically (no .ico dependency)."""
+    size = 64
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.Antialiasing)
+
+    # Dark circular backdrop with purple accent ring
+    painter.setPen(QPen(QColor(120, 90, 230), 4))
+    painter.setBrush(QColor(18, 19, 22))
+    painter.drawEllipse(4, 4, size - 8, size - 8)
+
+    # Turquoise iris ring
+    painter.setPen(QPen(QColor(45, 212, 191), 3))
+    painter.setBrush(QColor(45, 212, 191, 60))
+    painter.drawEllipse(17, 17, size - 34, size - 34)
+
+    # Dark pupil + white specular highlight
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(15, 23, 42))
+    painter.drawEllipse(25, 25, 14, 14)
+    painter.setBrush(QColor(255, 255, 255, 230))
+    painter.drawEllipse(34, 24, 5, 5)
+
+    painter.end()
+    return QIcon(pix)
 
 
 class BeamEyeTrackerApp(QMainWindow):
@@ -73,9 +121,13 @@ class BeamEyeTrackerApp(QMainWindow):
             screenshot_path is None or settings_path is not None
         )
         self._closed: bool = False
+        self._really_quit: bool = False
+        self._tray_notified: bool = False
 
         self.setWindowTitle("Beam Eye Tracker (Full Unlocked Edition)")
         self.resize(1120, 740)
+        self._app_icon: QIcon = _create_tray_icon()
+        self.setWindowIcon(self._app_icon)
 
         # Load decompiled mechanics constants and user settings
         self.mechanics: MechanicsConfig = load_mechanics()
@@ -96,6 +148,13 @@ class BeamEyeTrackerApp(QMainWindow):
             host=self.settings.udp_host,
             port=self.settings.udp_port,
             enabled=self.settings.udp_enabled,
+        )
+        self.freetrack_broadcaster: FreeTrackBroadcaster = FreeTrackBroadcaster(
+            enabled=self.settings.freetrack_enabled,
+        )
+        self.hotkey_manager: GlobalHotkeyManager = GlobalHotkeyManager(
+            enabled=(self.screenshot_path is None),
+            parent=self,
         )
         self.camera_worker: CameraWorker = CameraWorker(
             settings=self.settings,
@@ -120,11 +179,22 @@ class BeamEyeTrackerApp(QMainWindow):
             self.active_tracker_backend
         )
         self.last_processing_ms: float = 0.0
+        self._last_ft_res: tuple[int, int] = (0, 0)
         self._screenshot_timer: Optional[QTimer] = None
+        self._tray_hide_timer: QTimer = QTimer(self)
+        self._tray_hide_timer.setSingleShot(True)
+        self._tray_hide_timer.timeout.connect(self._hide_to_tray)
+        self._local_shortcuts: dict[str, QShortcut] = {}
+        self._hotkey_edits: dict[str, QKeySequenceEdit] = {}
+        self._hotkey_status_labels: dict[str, QLabel] = {}
+        self.tray_icon: Optional[QSystemTrayIcon] = None
+        self.act_tray_pause: Optional[QAction] = None
+        self.act_tray_overlay: Optional[QAction] = None
 
         self.apply_theme()
         self.init_ui()
         self.setup_hotkeys()
+        self.setup_tray()
         self._sync_calibration_badges()
         self._refresh_tracker_badge()
 
@@ -240,7 +310,7 @@ class BeamEyeTrackerApp(QMainWindow):
                 margin-bottom: -5px;
                 border-radius: 8px;
             }
-            QComboBox, QLineEdit, QSpinBox {
+            QComboBox, QLineEdit, QSpinBox, QKeySequenceEdit {
                 background-color: #1f2024;
                 border: 1px solid #3f3f46;
                 border-radius: 6px;
@@ -410,11 +480,18 @@ class BeamEyeTrackerApp(QMainWindow):
 
         status_bar.addStretch()
 
+        self.lbl_ft_bar_status = QLabel()
+        self.lbl_ft_bar_status.setStyleSheet(
+            "color: #a1a1aa; font-size: 12px; padding-right: 12px;"
+        )
+        status_bar.addWidget(self.lbl_ft_bar_status)
+
         self.lbl_udp_status = QLabel()
         self.lbl_udp_status.setStyleSheet(
             "color: #22c55e; font-size: 12px; font-weight: bold;"
         )
         self._refresh_udp_labels()
+        self._refresh_freetrack_labels()
         status_bar.addWidget(self.lbl_udp_status)
 
         root_layout.addLayout(status_bar)
@@ -618,14 +695,22 @@ class BeamEyeTrackerApp(QMainWindow):
 
         grp = QGroupBox("Opcje Aplikacji")
         g_layout = QVBoxLayout(grp)
+        g_layout.setSpacing(10)
 
-        chk_boot = QCheckBox("Uruchamiaj z systemem Windows")
-        chk_boot.setChecked(True)
-        g_layout.addWidget(chk_boot)
+        self.chk_tray = QCheckBox(
+            "Minimalizuj do zasobnika systemowego (System Tray)"
+        )
+        self.chk_tray.setChecked(self.settings.minimize_to_tray)
+        self.chk_tray.toggled.connect(self.on_minimize_to_tray_toggled)
+        g_layout.addWidget(self.chk_tray)
 
-        chk_tray = QCheckBox("Minimalizuj do zasobnika systemowego (Tray)")
-        chk_tray.setChecked(True)
-        g_layout.addWidget(chk_tray)
+        tray_hint = QLabel(
+            "Po zminimalizowaniu aplikacja ukrywa podgląd wideo (oszczędność CPU), "
+            "utrzymując pełne śledzenie 6DoF dla gier."
+        )
+        tray_hint.setWordWrap(True)
+        tray_hint.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        g_layout.addWidget(tray_hint)
 
         g_layout.addWidget(QLabel("Język interfejsu:"))
         cb_lang = QComboBox()
@@ -642,24 +727,27 @@ class BeamEyeTrackerApp(QMainWindow):
 
         grp = QGroupBox("Optymalizacja & AI")
         g_layout = QVBoxLayout(grp)
+        g_layout.setSpacing(10)
 
-        chk_low_lat = QCheckBox(
+        self.chk_low_lat = QCheckBox(
             "Tryb ultraniskiego opóźnienia (Low Latency Mode)"
         )
-        chk_low_lat.setChecked(True)
-        g_layout.addWidget(chk_low_lat)
+        self.chk_low_lat.setChecked(self.settings.low_latency_mode)
+        self.chk_low_lat.toggled.connect(self.on_low_latency_toggled)
+        g_layout.addWidget(self.chk_low_lat)
 
         g_layout.addWidget(QLabel("Profil obciążenia CPU AI:"))
-        cb_perf = QComboBox()
-        cb_perf.addItems(
-            [
-                "Eco (Maksymalna oszczędność baterii)",
-                "Zbalansowany",
-                "Wysoka wydajność (Gaming)",
-            ]
+        self.cb_perf = QComboBox()
+        self.cb_perf.addItem("Eco (640×480, co 2. klatka — oszczędność CPU)", "eco")
+        self.cb_perf.addItem("Zbalansowany (720p, 30 FPS)", "balanced")
+        self.cb_perf.addItem("Wysoka wydajność (Gaming — 720p, 60 FPS)", "gaming")
+        perf_idx = self.cb_perf.findData(self.settings.performance_profile)
+        if perf_idx >= 0:
+            self.cb_perf.setCurrentIndex(perf_idx)
+        self.cb_perf.currentIndexChanged.connect(
+            self.on_performance_profile_changed
         )
-        cb_perf.setCurrentIndex(2)
-        g_layout.addWidget(cb_perf)
+        g_layout.addWidget(self.cb_perf)
 
         layout.addWidget(grp)
         layout.addStretch()
@@ -669,20 +757,49 @@ class BeamEyeTrackerApp(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
 
-        grp = QGroupBox("Skróty Klawiszowe")
-        g_layout = QGridLayout(grp)
+        grp = QGroupBox("Globalne Skróty Klawiszowe (Windows)")
+        v_layout = QVBoxLayout(grp)
+        v_layout.setSpacing(10)
 
-        g_layout.addWidget(QLabel("Wyśrodkowanie śledzenia:"), 0, 0)
-        g_layout.addWidget(QLabel("<b>F12</b>"), 0, 1)
+        g_layout = QGridLayout()
+        g_layout.setHorizontalSpacing(8)
+        g_layout.setVerticalSpacing(8)
+        g_layout.setColumnStretch(1, 1)
 
-        g_layout.addWidget(QLabel("Wstrzymanie / Wznowienie:"), 1, 0)
-        g_layout.addWidget(QLabel("<b>F11</b>"), 1, 1)
+        hotkey_rows = (
+            ("recenter_6dof", "Wyśrodkowanie 6DoF:"),
+            ("recenter_gaze", "Wyśrodkowanie wzroku:"),
+            ("toggle_pause", "Pauza / Wznów:"),
+            ("toggle_overlay", "Nakładka wzroku:"),
+        )
 
-        g_layout.addWidget(QLabel("Przełącznik nakładki wzroku:"), 2, 0)
-        g_layout.addWidget(QLabel("<b>F10</b>"), 2, 1)
+        self._hotkey_edits = {}
+        self._hotkey_status_labels = {}
 
-        g_layout.addWidget(QLabel("Wyśrodkowanie wzroku (nakładka):"), 3, 0)
-        g_layout.addWidget(QLabel("<b>Shift+F12</b>"), 3, 1)
+        for row, (action_id, caption) in enumerate(hotkey_rows):
+            g_layout.addWidget(QLabel(caption), row, 0)
+
+            seq_edit = QKeySequenceEdit(
+                QKeySequence(self.settings.hotkeys.get(action_id, ""))
+            )
+            if hasattr(seq_edit, "setMaximumSequenceLength"):
+                seq_edit.setMaximumSequenceLength(1)
+            seq_edit.keySequenceChanged.connect(
+                lambda seq, aid=action_id: self.on_hotkey_edited(aid, seq)
+            )
+            self._hotkey_edits[action_id] = seq_edit
+            g_layout.addWidget(seq_edit, row, 1)
+
+            lbl_status = QLabel("—")
+            lbl_status.setStyleSheet("font-size: 11px; color: #a1a1aa;")
+            self._hotkey_status_labels[action_id] = lbl_status
+            g_layout.addWidget(lbl_status, row, 2)
+
+        v_layout.addLayout(g_layout)
+
+        btn_reset_hk = QPushButton("Przywróć domyślne skróty")
+        btn_reset_hk.clicked.connect(self.reset_default_hotkeys)
+        v_layout.addWidget(btn_reset_hk)
 
         layout.addWidget(grp)
         layout.addStretch()
@@ -792,11 +909,16 @@ class BeamEyeTrackerApp(QMainWindow):
 
         g_layout.addLayout(endpoint_grid)
 
-        chk_ft = QCheckBox("Włącz Emulację TrackIR / FreeTrack 2.0 Enhanced")
-        chk_ft.setChecked(False)
-        chk_ft.setEnabled(False)
-        chk_ft.setToolTip("Planowane w kolejnym etapie rozwoju.")
-        g_layout.addWidget(chk_ft)
+        self.chk_ft = QCheckBox(
+            "Emulacja FreeTrack 2.0 / TrackIR (FT_SharedMem)"
+        )
+        self.chk_ft.setChecked(self.settings.freetrack_enabled)
+        self.chk_ft.toggled.connect(self.on_freetrack_toggled)
+        g_layout.addWidget(self.chk_ft)
+
+        self.lbl_ft_status = QLabel()
+        self.lbl_ft_status.setStyleSheet("font-size: 12px; font-weight: bold;")
+        g_layout.addWidget(self.lbl_ft_status)
 
         self.lbl_udp_counter = QLabel(
             "Wysłano pakietów UDP: 0 | Format: 48 bajtów Little-Endian (6 x double)"
@@ -1056,13 +1178,251 @@ class BeamEyeTrackerApp(QMainWindow):
                 "color: #a1a1aa; font-size: 12px; font-weight: bold;"
             )
 
-    # ---------------- Interaction Slots ----------------
+    def _refresh_freetrack_labels(self) -> None:
+        if self.freetrack_broadcaster.is_active:
+            txt = (
+                f"FreeTrack 2.0 (FT_SharedMem): Aktywny "
+                f"({self.freetrack_broadcaster.packets_sent:,} pakietów)"
+            )
+            style = "color: #22c55e; font-size: 12px; font-weight: bold;"
+        elif self.freetrack_broadcaster.enabled:
+            txt = "FreeTrack 2.0 (FT_SharedMem): Niedostępny na tym systemie"
+            style = "color: #f59e0b; font-size: 12px; font-weight: bold;"
+        else:
+            txt = "FreeTrack 2.0 (FT_SharedMem): Wyłączony"
+            style = "color: #a1a1aa; font-size: 12px; font-weight: bold;"
+
+        if hasattr(self, "lbl_ft_status"):
+            self.lbl_ft_status.setText(txt)
+            self.lbl_ft_status.setStyleSheet(style)
+        if hasattr(self, "lbl_ft_bar_status"):
+            short_txt = (
+                f"FreeTrack: Aktywny ({self.freetrack_broadcaster.packets_sent})"
+                if self.freetrack_broadcaster.is_active
+                else "FreeTrack: Wyłączony"
+            )
+            self.lbl_ft_bar_status.setText(short_txt)
+            self.lbl_ft_bar_status.setStyleSheet(
+                f"{style} padding-right: 12px;"
+            )
+
+    # ---------------- System Tray & Global Hotkeys ----------------
+
+    def _hotkey_action_handlers(self) -> dict[str, object]:
+        return {
+            "recenter_6dof": self.recenter_tracking,
+            "recenter_gaze": self.recenter_gaze_center,
+            "toggle_pause": self.toggle_pause,
+            "toggle_overlay": self.toggle_overlay,
+        }
 
     def setup_hotkeys(self) -> None:
-        QShortcut(QKeySequence("F12"), self, self.recenter_tracking)
-        QShortcut(QKeySequence("Shift+F12"), self, self.recenter_gaze_center)
-        QShortcut(QKeySequence("F11"), self, self.toggle_pause)
-        QShortcut(QKeySequence("F10"), self, self.toggle_overlay)
+        self.hotkey_manager.hotkey_triggered.connect(
+            self.on_global_hotkey_triggered
+        )
+        self._apply_hotkeys()
+
+    def _apply_hotkeys(self) -> None:
+        """Register OS global hotkeys and fall back to local QShortcuts only when needed."""
+        status_map = self.hotkey_manager.set_hotkeys(self.settings.hotkeys)
+
+        # Remove previous local fallback shortcuts
+        for sc in self._local_shortcuts.values():
+            sc.setEnabled(False)
+            sc.deleteLater()
+        self._local_shortcuts.clear()
+
+        handlers = self._hotkey_action_handlers()
+        for action_id, handler in handlers.items():
+            seq_str = self.settings.hotkeys.get(action_id, "")
+            is_global = self.hotkey_manager.is_registered_globally(action_id)
+            if not is_global and seq_str:
+                sc = QShortcut(QKeySequence(seq_str), self, handler)
+                self._local_shortcuts[action_id] = sc
+
+            lbl = self._hotkey_status_labels.get(action_id)
+            if lbl is not None:
+                ok, reason = status_map.get(action_id, (False, "Lokalny"))
+                if ok and is_global:
+                    lbl.setText("Globalny — działa w grach")
+                    lbl.setStyleSheet(
+                        "font-size: 11px; color: #22c55e; font-weight: bold;"
+                    )
+                else:
+                    lbl.setText("Lokalny (zajęty)" if reason else "Lokalny")
+                    lbl.setStyleSheet("font-size: 11px; color: #f59e0b;")
+
+        self._refresh_hotkey_captions()
+
+    def _refresh_hotkey_captions(self) -> None:
+        hk = self.settings.hotkeys
+        k_rec = hk.get("recenter_6dof", "F12")
+        k_gaze = hk.get("recenter_gaze", "Shift+F12")
+        k_pause = hk.get("toggle_pause", "F11")
+        k_ov = hk.get("toggle_overlay", "F10")
+
+        self.btn_recenter.setText(f"Wyśrodkuj ({k_rec})")
+        self.btn_pause.setText(
+            f"Wznów ({k_pause})" if self.is_tracking_paused else f"Pauza ({k_pause})"
+        )
+        if hasattr(self, "btn_recenter_gaze"):
+            self.btn_recenter_gaze.setText(f"Wyśrodkuj wzrok ({k_gaze})")
+        if hasattr(self, "chk_ov_show"):
+            self.chk_ov_show.setText(
+                f"Wyświetlaj nakładkę wzroku na pulpicie ({k_ov})"
+            )
+
+    @Slot(str)
+    def on_global_hotkey_triggered(self, action_id: str) -> None:
+        handler = self._hotkey_action_handlers().get(action_id)
+        if callable(handler):
+            handler()
+
+    def on_hotkey_edited(self, action_id: str, sequence: QKeySequence) -> None:
+        seq_str = sequence.toString(QKeySequence.PortableText).strip()
+        if not seq_str:
+            # Revert empty edit back to current setting
+            edit = self._hotkey_edits.get(action_id)
+            if edit is not None:
+                edit.blockSignals(True)
+                edit.setKeySequence(
+                    QKeySequence(self.settings.hotkeys.get(action_id, ""))
+                )
+                edit.blockSignals(False)
+            return
+
+        if self.settings.hotkeys.get(action_id) == seq_str:
+            return
+        self.settings.hotkeys[action_id] = seq_str
+        self._apply_hotkeys()
+        self._save_settings()
+
+    def reset_default_hotkeys(self) -> None:
+        defaults = default_hotkeys()
+        self.settings.hotkeys = dict(defaults)
+        for action_id, seq_str in defaults.items():
+            edit = self._hotkey_edits.get(action_id)
+            if edit is not None:
+                edit.blockSignals(True)
+                edit.setKeySequence(QKeySequence(seq_str))
+                edit.blockSignals(False)
+        self._apply_hotkeys()
+        self._save_settings()
+
+    def setup_tray(self) -> None:
+        if self.screenshot_path is not None:
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        tray = QSystemTrayIcon(self._app_icon, self)
+        tray.setToolTip("Beam Eye Tracker")
+
+        menu = QMenu(self)
+        act_show = QAction("Pokaż okno", self)
+        act_show.triggered.connect(self.restore_from_tray)
+        menu.addAction(act_show)
+
+        menu.addSeparator()
+
+        act_rec6 = QAction("Wyśrodkuj 6DoF", self)
+        act_rec6.triggered.connect(self.recenter_tracking)
+        menu.addAction(act_rec6)
+
+        act_rec_gaze = QAction("Wyśrodkuj wzrok", self)
+        act_rec_gaze.triggered.connect(self.recenter_gaze_center)
+        menu.addAction(act_rec_gaze)
+
+        self.act_tray_pause = QAction("Pauza", self)
+        self.act_tray_pause.triggered.connect(self.toggle_pause)
+        menu.addAction(self.act_tray_pause)
+
+        self.act_tray_overlay = QAction("Nakładka Wzroku", self)
+        self.act_tray_overlay.setCheckable(True)
+        self.act_tray_overlay.setChecked(self.settings.overlay_enabled)
+        self.act_tray_overlay.toggled.connect(self.set_overlay_enabled)
+        menu.addAction(self.act_tray_overlay)
+
+        menu.addSeparator()
+
+        act_quit = QAction("Zakończ", self)
+        act_quit.triggered.connect(self.quit_application)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self.on_tray_activated)
+        tray.show()
+        self.tray_icon = tray
+
+    def on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore_from_tray()
+
+    def _hide_to_tray(self) -> None:
+        if self._closed or self.screenshot_path is not None:
+            return
+        self.hide()
+        if self.tray_icon is not None and not self._tray_notified:
+            self._tray_notified = True
+            self.tray_icon.showMessage(
+                "Beam Eye Tracker",
+                "Aplikacja działa w tle w zasobniku (śledzenie 6DoF aktywne).",
+                QSystemTrayIcon.Information,
+                2500,
+            )
+
+    def restore_from_tray(self) -> None:
+        self.camera_worker.set_preview_enabled(True)
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+
+    def quit_application(self) -> None:
+        self._really_quit = True
+        self.close()
+        QApplication.quit()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.WindowStateChange
+            and self.isMinimized()
+            and self.settings.minimize_to_tray
+            and self.screenshot_path is None
+            and self.tray_icon is not None
+            and not self._really_quit
+        ):
+            self.camera_worker.set_preview_enabled(False)
+            self._tray_hide_timer.start(0)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.camera_worker.set_preview_enabled(True)
+
+    # ---------------- Interaction Slots ----------------
+
+    def on_minimize_to_tray_toggled(self, checked: bool) -> None:
+        self.settings.minimize_to_tray = bool(checked)
+        self._save_settings()
+
+    def on_low_latency_toggled(self, checked: bool) -> None:
+        self.settings.low_latency_mode = bool(checked)
+        self._push_worker_settings()
+
+    def on_performance_profile_changed(self, index: int) -> None:
+        prof = self.cb_perf.currentData()
+        if isinstance(prof, str) and prof in VALID_PERFORMANCE_PROFILES:
+            self.settings.performance_profile = prof
+            self._push_worker_settings()
+
+    def on_freetrack_toggled(self, checked: bool) -> None:
+        self.settings.freetrack_enabled = bool(checked)
+        self.freetrack_broadcaster.set_enabled(bool(checked))
+        self._refresh_freetrack_labels()
+        self._save_settings()
 
     def on_show_mesh_toggled(self, checked: bool) -> None:
         self.video_preview.draw_mesh = bool(checked)
@@ -1329,21 +1689,27 @@ class BeamEyeTrackerApp(QMainWindow):
 
     def toggle_pause(self) -> None:
         self.is_tracking_paused = not self.is_tracking_paused
-        self.btn_pause.setText(
-            "Wznów (F11)" if self.is_tracking_paused else "Pauza (F11)"
-        )
+        self._refresh_hotkey_captions()
         self.btn_pause.setStyleSheet(
             "background-color: #f59e0b;" if self.is_tracking_paused else ""
         )
+        if self.act_tray_pause is not None:
+            self.act_tray_pause.setText(
+                "Wznów" if self.is_tracking_paused else "Pauza"
+            )
 
     def set_overlay_enabled(self, enabled: bool) -> None:
-        """Synchronize overlay window visibility, settings, and checkbox state."""
+        """Synchronize overlay window visibility, settings, checkbox, and tray action."""
         state = bool(enabled)
         self.settings.overlay_enabled = state
         if self.chk_ov_show.isChecked() != state:
             self.chk_ov_show.blockSignals(True)
             self.chk_ov_show.setChecked(state)
             self.chk_ov_show.blockSignals(False)
+        if self.act_tray_overlay is not None and self.act_tray_overlay.isChecked() != state:
+            self.act_tray_overlay.blockSignals(True)
+            self.act_tray_overlay.setChecked(state)
+            self.act_tray_overlay.blockSignals(False)
         self.gaze_overlay.set_overlay_visible(
             state and (self.screenshot_path is None)
         )
@@ -1401,31 +1767,46 @@ class BeamEyeTrackerApp(QMainWindow):
         if raw_pose.tracker_name and raw_pose.tracker_name != self.active_tracker_backend:
             self.active_tracker_backend = raw_pose.tracker_name
             self.active_tracker_label = tracker_display_label(raw_pose.tracker_name)
-        self._refresh_tracker_badge()
 
-        self.video_preview.update_frame(q_img, filtered_pose)
-        self.gizmo.update_pose(
-            filtered_pose.yaw, filtered_pose.pitch, filtered_pose.roll
-        )
+        if not q_img.isNull():
+            res = (q_img.width(), q_img.height())
+            if res != self._last_ft_res:
+                self._last_ft_res = res
+                self.freetrack_broadcaster.update_camera_resolution(*res)
 
-        self.lbl_telemetry.setText(
-            f"Yaw:   {filtered_pose.yaw:+6.1f}°\n"
-            f"Pitch: {filtered_pose.pitch:+6.1f}°\n"
-            f"Roll:  {filtered_pose.roll:+6.1f}°\n"
-            f"X:     {filtered_pose.x:+6.1f} cm\n"
-            f"Y:     {filtered_pose.y:+6.1f} cm\n"
-            f"Z:     {filtered_pose.z:+6.1f} cm"
-        )
+        if self.isVisible():
+            self._refresh_tracker_badge()
+            if not q_img.isNull():
+                self.video_preview.update_frame(q_img, filtered_pose)
+            self.gizmo.update_pose(
+                filtered_pose.yaw, filtered_pose.pitch, filtered_pose.roll
+            )
+
+            self.lbl_telemetry.setText(
+                f"Yaw:   {filtered_pose.yaw:+6.1f}°\n"
+                f"Pitch: {filtered_pose.pitch:+6.1f}°\n"
+                f"Roll:  {filtered_pose.roll:+6.1f}°\n"
+                f"X:     {filtered_pose.x:+6.1f} cm\n"
+                f"Y:     {filtered_pose.y:+6.1f} cm\n"
+                f"Z:     {filtered_pose.z:+6.1f} cm"
+            )
 
         self.broadcaster.send_pose(
             filtered_pose,
             lost_face_mode=self.settings.lost_face_mode,
         )
-        self.lbl_udp_counter.setText(
-            f"Wysłano pakietów UDP: {self.broadcaster.packet_count:,} | "
-            "Format: 48 bajtów Little-Endian (6 x double)"
+        self.freetrack_broadcaster.send_pose(
+            filtered_pose,
+            lost_face_mode=self.settings.lost_face_mode,
+            raw_pose=raw_pose,
         )
-        self._refresh_udp_labels()
+        if self.isVisible():
+            self.lbl_udp_counter.setText(
+                f"Wysłano pakietów UDP: {self.broadcaster.packet_count:,} | "
+                "Format: 48 bajtów Little-Endian (6 x double)"
+            )
+            self._refresh_udp_labels()
+            self._refresh_freetrack_labels()
 
         self.gaze_overlay.update_from_poses(raw_pose, filtered_pose)
 
@@ -1458,9 +1839,14 @@ class BeamEyeTrackerApp(QMainWindow):
             self._closed = True
             if self._screenshot_timer is not None:
                 self._screenshot_timer.stop()
+            self._tray_hide_timer.stop()
             self._save_settings()
+            self.hotkey_manager.unregister_all()
             self.camera_worker.stop()
             self.broadcaster.close()
+            self.freetrack_broadcaster.close()
             self.gaze_overlay.hide()
             self.gaze_overlay.close()
+            if self.tray_icon is not None:
+                self.tray_icon.hide()
         event.accept()

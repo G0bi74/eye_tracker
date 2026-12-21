@@ -16,8 +16,20 @@ VALID_LOST_FACE_MODES: tuple[str, ...] = ("hold", "center")
 VALID_CAMERA_POSITIONS: tuple[str, ...] = ("top", "bottom", "left", "right")
 VALID_TRACKER_BACKENDS: tuple[str, ...] = ("mediapipe", "haar")
 VALID_CALIBRATION_POINTS: tuple[int, ...] = (5, 9)
+VALID_PERFORMANCE_PROFILES: tuple[str, ...] = ("eco", "balanced", "gaming")
+DEFAULT_HOTKEYS: dict[str, str] = {
+    "recenter_6dof": "F12",
+    "recenter_gaze": "Shift+F12",
+    "toggle_pause": "F11",
+    "toggle_overlay": "F10",
+}
 APP_CONFIG_DIR_NAME: str = "BeamEyeTrackerClone"
 SETTINGS_FILENAME: str = "settings.json"
+
+
+def default_hotkeys() -> dict[str, str]:
+    """Return a fresh copy of the default action -> key sequence hotkey map."""
+    return dict(DEFAULT_HOTKEYS)
 
 
 def get_default_settings_path() -> Path:
@@ -59,11 +71,18 @@ class AppSettings:
     overlay_color_rgb: tuple[int, int, int] = (120, 90, 230)
     overlay_screen_index: int = 0
 
-    # OpenTrack UDP settings
+    # OpenTrack UDP & FreeTrack 2.0 output settings
     udp_enabled: bool = True
     udp_host: str = "127.0.0.1"
     udp_port: int = 4242
     lost_face_mode: str = "hold"
+    freetrack_enabled: bool = False
+
+    # Windows UX, performance profiles, and configurable global hotkeys (no OS autostart)
+    minimize_to_tray: bool = False
+    performance_profile: str = "balanced"
+    low_latency_mode: bool = False
+    hotkeys: dict[str, str] = field(default_factory=default_hotkeys)
 
     # Gaze calibration & recenter profile
     calibration: CalibrationProfile = field(default_factory=CalibrationProfile)
@@ -110,6 +129,16 @@ class AppSettings:
             "udp_host": str(self.udp_host),
             "udp_port": int(self.udp_port),
             "lost_face_mode": str(self.lost_face_mode),
+            "freetrack_enabled": bool(self.freetrack_enabled),
+            "minimize_to_tray": bool(self.minimize_to_tray),
+            "performance_profile": str(self.performance_profile),
+            "low_latency_mode": bool(self.low_latency_mode),
+            "hotkeys": {
+                action: (
+                    str(self.hotkeys.get(action, default_seq)).strip() or default_seq
+                )
+                for action, default_seq in DEFAULT_HOTKEYS.items()
+            },
             "calibration": self.calibration.to_dict(),
         }
 
@@ -174,6 +203,22 @@ class AppSettings:
 
         udp_host = str(data.get("udp_host", defaults.udp_host)).strip() or defaults.udp_host
 
+        perf_profile = str(
+            data.get("performance_profile", defaults.performance_profile)
+        ).strip().lower()
+        if perf_profile not in VALID_PERFORMANCE_PROFILES:
+            perf_profile = defaults.performance_profile
+
+        hotkeys = default_hotkeys()
+        raw_hotkeys = data.get("hotkeys")
+        if isinstance(raw_hotkeys, dict):
+            for action, default_seq in DEFAULT_HOTKEYS.items():
+                raw_val = raw_hotkeys.get(action)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    hotkeys[action] = raw_val.strip()
+                else:
+                    hotkeys[action] = default_seq
+
         return cls(
             camera_index=_int("camera_index", defaults.camera_index, 0, 32),
             fps=_int("fps", defaults.fps, 5, 240),
@@ -200,6 +245,11 @@ class AppSettings:
             udp_host=udp_host,
             udp_port=_int("udp_port", defaults.udp_port, 1, 65535),
             lost_face_mode=lost_mode,
+            freetrack_enabled=_bool("freetrack_enabled", defaults.freetrack_enabled),
+            minimize_to_tray=_bool("minimize_to_tray", defaults.minimize_to_tray),
+            performance_profile=perf_profile,
+            low_latency_mode=_bool("low_latency_mode", defaults.low_latency_mode),
+            hotkeys=hotkeys,
             calibration=CalibrationProfile.from_dict(data.get("calibration")),
         )
 

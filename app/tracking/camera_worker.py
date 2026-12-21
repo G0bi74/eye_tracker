@@ -36,6 +36,37 @@ _TRACKER_LABELS: dict[str, str] = {
     "sim": "Symulacja",
 }
 
+_PERFORMANCE_PROFILE_CONFIG: dict[str, tuple[int, int, int, int]] = {
+    # profile -> (req_width, req_height, default_fps, frame_skip)
+    "eco": (640, 480, 30, 2),
+    "balanced": (1280, 720, 30, 1),
+    "gaming": (1280, 720, 60, 1),
+}
+
+
+def _profile_capture_config(profile: str) -> tuple[int, int, int, int]:
+    """Return ``(req_w, req_h, default_fps, frame_skip)`` for a performance profile."""
+    key = (profile or "balanced").strip().lower()
+    return _PERFORMANCE_PROFILE_CONFIG.get(key, _PERFORMANCE_PROFILE_CONFIG["balanced"])
+
+
+def _effective_target_fps(settings_fps: int, profile: str) -> int:
+    """Resolve effective loop/capture FPS from user setting and performance profile."""
+    _, _, profile_fps, _ = _profile_capture_config(profile)
+    fps = max(5, int(settings_fps))
+    key = (profile or "balanced").strip().lower()
+    if key == "gaming":
+        return max(fps, profile_fps)
+    if key == "eco":
+        return min(fps, profile_fps)
+    return fps
+
+
+def _effective_smoothing(settings: AppSettings) -> float:
+    """Compute effective 1-Euro filter smoothing (halved in Low Latency mode)."""
+    base = max(0.0, min(1.0, float(settings.smoothing)))
+    return max(0.0, base * 0.5) if settings.low_latency_mode else base
+
 
 def tracker_display_label(backend_id: str) -> str:
     """Return a user-facing Polish label for a tracker backend identifier."""
@@ -305,13 +336,14 @@ class CameraWorker(QThread):
 
         self._filter_bank: PoseFilterBank = PoseFilterBank(
             mechanics=self._mechanics,
-            smoothing=self._settings.smoothing,
+            smoothing=_effective_smoothing(self._settings),
         )
 
         # Mutex protecting all cross-thread state and pending commands
         self._mutex: QMutex = QMutex()
         self._running: bool = False
         self._stop_requested: bool = False
+        self._preview_enabled: bool = True
 
         # Pending command slots (written by GUI thread, consumed by worker thread)
         self._pending_camera_index: Optional[int] = None
@@ -329,9 +361,16 @@ class CameraWorker(QThread):
         # Worker-thread-only state (never touched directly by GUI thread after start)
         self._cap: Optional[cv2.VideoCapture] = None
         self._camera_index: int = int(self._settings.camera_index)
-        self._applied_cam_fps: int = int(self._settings.fps)
+        self._applied_profile: str = str(self._settings.performance_profile)
+        init_w, init_h, _, _ = _profile_capture_config(self._applied_profile)
+        self._applied_req_res: tuple[int, int] = (init_w, init_h)
+        self._applied_cam_fps: int = _effective_target_fps(
+            self._settings.fps, self._applied_profile
+        )
         self._camera_reported_fps: float = 0.0
         self._last_capture_read_sec: float = 0.0
+        self._frame_counter: int = 0
+        self._has_tracker_pose: bool = False
         self._video_path: Optional[str] = str(video_path) if video_path else None
         self._sim_mode: bool = bool(sim_mode)
         self._source_mode: str = "disconnected"  # "camera" | "video" | "sim" | "disconnected"
@@ -436,6 +475,16 @@ class CameraWorker(QThread):
             self._pending_video_path_set = True
             self._pending_video_path = str(path) if path else None
 
+    def set_preview_enabled(self, enabled: bool) -> None:
+        """Thread-safely enable or disable RGB/QImage preview conversion (e.g. tray mode)."""
+        with QMutexLocker(self._mutex):
+            self._preview_enabled = bool(enabled)
+
+    def is_preview_enabled(self) -> bool:
+        """Return whether RGB/QImage preview generation is currently enabled."""
+        with QMutexLocker(self._mutex):
+            return bool(self._preview_enabled)
+
     def get_recenter_offsets(self) -> dict[str, float]:
         """Return a thread-safe snapshot of the current recenter offsets."""
         with QMutexLocker(self._mutex):
@@ -495,6 +544,8 @@ class CameraWorker(QThread):
         self._tracker_backend_id = active_id
         self._filter_bank.reset()
         self._prev_face_detected = False
+        self._frame_counter = 0
+        self._has_tracker_pose = False
         with QMutexLocker(self._mutex):
             self._active_tracker_backend = active_id
         self.tracker_changed.emit(active_id, tracker_display_label(active_id))
@@ -516,7 +567,12 @@ class CameraWorker(QThread):
         self._is_connected = False
         self._read_failures = 0
 
-    def _open_camera(self, index: int, target_fps: int) -> bool:
+    def _open_camera(
+        self,
+        index: int,
+        target_fps: int,
+        profile: Optional[str] = None,
+    ) -> bool:
         self._release_capture()
         self._camera_index = max(0, int(index))
         self._source_mode = "camera"
@@ -524,19 +580,24 @@ class CameraWorker(QThread):
         self._reset_tracker_state()
         self._filter_bank.reset()
         self._prev_face_detected = False
+        self._frame_counter = 0
+        self._has_tracker_pose = False
+
+        active_profile = (profile or self._applied_profile or "balanced").strip().lower()
+        req_w, req_h, _, _ = _profile_capture_config(active_profile)
+        fps_clamped = _effective_target_fps(target_fps, active_profile)
 
         with _suppress_cv_probe_warnings():
             cap = _open_capture_device(self._camera_index, allow_msmf_fallback=True)
 
         if cap is not None and cap.isOpened():
             self._cap = cap
-            fps_clamped = max(5, int(target_fps))
-            # Request HD 1280x720 MJPG + minimal capture buffer; cameras that do not
-            # support 720p/MJPG safely keep their native resolution and report it below.
+            # Request profile resolution (640x480 Eco or 1280x720 Balanced/Gaming)
+            # with MJPG + minimal capture buffer; cameras fall back safely if unsupported.
             for prop, val in (
                 (cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*"MJPG"))),
-                (cv2.CAP_PROP_FRAME_WIDTH, 1280.0),
-                (cv2.CAP_PROP_FRAME_HEIGHT, 720.0),
+                (cv2.CAP_PROP_FRAME_WIDTH, float(req_w)),
+                (cv2.CAP_PROP_FRAME_HEIGHT, float(req_h)),
                 (cv2.CAP_PROP_FPS, float(fps_clamped)),
                 (cv2.CAP_PROP_BUFFERSIZE, 1.0),
             ):
@@ -544,6 +605,8 @@ class CameraWorker(QThread):
                     self._cap.set(prop, val)
                 except Exception:
                     pass
+            self._applied_profile = active_profile
+            self._applied_req_res = (req_w, req_h)
             self._applied_cam_fps = fps_clamped
             try:
                 reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -572,6 +635,8 @@ class CameraWorker(QThread):
         self._reset_tracker_state()
         self._filter_bank.reset()
         self._prev_face_detected = False
+        self._frame_counter = 0
+        self._has_tracker_pose = False
 
         cap: Optional[cv2.VideoCapture] = None
         try:
@@ -607,6 +672,8 @@ class CameraWorker(QThread):
         self._reset_tracker_state()
         self._filter_bank.reset()
         self._prev_face_detected = False
+        self._frame_counter = 0
+        self._has_tracker_pose = False
         with QMutexLocker(self._mutex):
             self._active_tracker_backend = "sim"
         self.tracker_changed.emit("sim", tracker_display_label("sim"))
@@ -657,10 +724,11 @@ class CameraWorker(QThread):
 
         self.cameras_enumerated.emit(found)
 
-    def _drain_pending_commands(self) -> tuple[AppSettings, bool]:
-        """Snapshot settings and execute any queued GUI commands on the worker thread."""
+    def _drain_pending_commands(self) -> tuple[AppSettings, bool, bool]:
+        """Snapshot settings/preview flag and execute queued GUI commands on worker thread."""
         with QMutexLocker(self._mutex):
             running = self._running and not self._stop_requested
+            preview_enabled = self._preview_enabled
             settings_snap = AppSettings.from_dict(
                 self._settings.to_dict(), mechanics=self._mechanics
             )
@@ -695,23 +763,65 @@ class CameraWorker(QThread):
             self._pending_video_path = None
 
         if not running:
-            return settings_snap, False
+            return settings_snap, False, preview_enabled
 
         if settings_dirty:
-            self._filter_bank.set_smoothing(settings_snap.smoothing)
-            target_cam_fps = max(5, int(settings_snap.fps))
+            self._filter_bank.set_smoothing(_effective_smoothing(settings_snap))
+            new_profile = str(settings_snap.performance_profile).strip().lower()
+            req_w, req_h, _, _ = _profile_capture_config(new_profile)
+            target_cam_fps = _effective_target_fps(settings_snap.fps, new_profile)
+            res_changed = (req_w, req_h) != self._applied_req_res
+            fps_changed = target_cam_fps != self._applied_cam_fps
+            self._applied_profile = new_profile
+
             if (
                 self._cap is not None
                 and self._cap.isOpened()
                 and self._source_mode == "camera"
-                and target_cam_fps != self._applied_cam_fps
+                and (res_changed or fps_changed)
             ):
-                try:
-                    self._cap.set(cv2.CAP_PROP_FPS, float(target_cam_fps))
-                    reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
-                    self._camera_reported_fps = reported_fps if reported_fps > 1.0 else 0.0
-                except Exception:
-                    pass
+                if res_changed:
+                    try:
+                        self._cap.set(
+                            cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*"MJPG"))
+                        )
+                        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(req_w))
+                        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(req_h))
+                        self._cap.set(cv2.CAP_PROP_FPS, float(target_cam_fps))
+                        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
+                    except Exception:
+                        pass
+                    if not self._cap.isOpened():
+                        self._open_camera(
+                            self._camera_index, target_cam_fps, profile=new_profile
+                        )
+                    else:
+                        self._applied_req_res = (req_w, req_h)
+                        self._applied_cam_fps = target_cam_fps
+                        try:
+                            reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                            self._camera_reported_fps = (
+                                reported_fps if reported_fps > 1.0 else 0.0
+                            )
+                        except Exception:
+                            pass
+                        w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+                        h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+                        self.camera_status.emit(
+                            f"Kamera USB [{self._camera_index}] ({w}x{h})", True
+                        )
+                else:
+                    try:
+                        self._cap.set(cv2.CAP_PROP_FPS, float(target_cam_fps))
+                        reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                        self._camera_reported_fps = (
+                            reported_fps if reported_fps > 1.0 else 0.0
+                        )
+                    except Exception:
+                        pass
+                    self._applied_cam_fps = target_cam_fps
+            else:
+                self._applied_req_res = (req_w, req_h)
                 self._applied_cam_fps = target_cam_fps
 
         if pending_tracker_backend is not None:
@@ -726,7 +836,11 @@ class CameraWorker(QThread):
                 if self._sim_mode:
                     self._enter_sim_mode()
                 else:
-                    self._open_camera(self._camera_index, settings_snap.fps)
+                    self._open_camera(
+                        self._camera_index,
+                        settings_snap.fps,
+                        profile=settings_snap.performance_profile,
+                    )
 
         requested_idx: Optional[int] = pending_camera_index
 
@@ -744,12 +858,20 @@ class CameraWorker(QThread):
                     self._camera_index = requested_idx
                     requested_idx = None
                     if not self._video_path:
-                        self._open_camera(self._camera_index, settings_snap.fps)
+                        self._open_camera(
+                            self._camera_index,
+                            settings_snap.fps,
+                            profile=settings_snap.performance_profile,
+                        )
                 elif was_sim or self._source_mode == "disconnected":
                     if self._video_path:
                         self._open_video_file(self._video_path)
                     else:
-                        self._open_camera(self._camera_index, settings_snap.fps)
+                        self._open_camera(
+                            self._camera_index,
+                            settings_snap.fps,
+                            profile=settings_snap.performance_profile,
+                        )
 
         if requested_idx is not None:
             already_active = (
@@ -760,7 +882,11 @@ class CameraWorker(QThread):
             )
             self._camera_index = requested_idx
             if not self._sim_mode and not self._video_path and not already_active:
-                self._open_camera(self._camera_index, settings_snap.fps)
+                self._open_camera(
+                    self._camera_index,
+                    settings_snap.fps,
+                    profile=settings_snap.performance_profile,
+                )
 
         if pending_enumerate:
             self._enumerate_cameras(enumerate_max)
@@ -787,7 +913,7 @@ class CameraWorker(QThread):
             else:
                 self._filter_bank.reset()
 
-        return settings_snap, True
+        return settings_snap, True, preview_enabled
 
     # ------------------------------------------------------------------
     # Frame acquisition helpers
@@ -947,8 +1073,20 @@ class CameraWorker(QThread):
                 self._read_failures = 0
                 if settings_snap.mirror:
                     frame = cv2.flip(frame, 1)
+                self._frame_counter += 1
+                _, _, _, frame_skip = _profile_capture_config(
+                    settings_snap.performance_profile
+                )
+                if (
+                    frame_skip > 1
+                    and (self._frame_counter % frame_skip) != 1
+                    and self._has_tracker_pose
+                ):
+                    return frame, self._last_raw_pose.copy()
+
                 tracker = self._ensure_tracker(emit_signal=True)
                 raw_pose = tracker.process(frame)
+                self._has_tracker_pose = True
                 return frame, raw_pose
 
             self._read_failures += 1
@@ -976,6 +1114,7 @@ class CameraWorker(QThread):
                 return
             self._running = True
             initial_fps = int(self._settings.fps)
+            initial_profile = str(self._settings.performance_profile)
 
         try:
             # Open initial source strictly on worker thread
@@ -984,22 +1123,29 @@ class CameraWorker(QThread):
             elif self._sim_mode:
                 self._enter_sim_mode()
             else:
-                self._open_camera(self._camera_index, initial_fps)
+                self._open_camera(
+                    self._camera_index, initial_fps, profile=initial_profile
+                )
 
             t_prev = time.monotonic()
 
             while True:
                 loop_start = time.monotonic()
-                settings_snap, keep_running = self._drain_pending_commands()
+                settings_snap, keep_running, preview_enabled = (
+                    self._drain_pending_commands()
+                )
                 if not keep_running:
                     break
 
                 dt = max(1e-4, loop_start - t_prev)
                 t_prev = loop_start
 
+                target_fps = _effective_target_fps(
+                    settings_snap.fps, settings_snap.performance_profile
+                )
+
                 acquired = self._acquire_frame(settings_snap, dt)
                 if acquired is None:
-                    target_fps = max(5, int(settings_snap.fps))
                     elapsed = time.monotonic() - loop_start
                     sleep_sec = (1.0 / float(target_fps)) - elapsed
                     if sleep_sec > 0.0:
@@ -1035,32 +1181,35 @@ class CameraWorker(QThread):
                     self._last_mount_pose = raw_pose.copy()
                     filtered_pose = raw_pose.copy()
 
-                # Convert BGR frame to owned RGB QImage for safe cross-thread delivery
-                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                img_h, img_w, channels = frame_rgb.shape
-                bytes_per_line = channels * img_w
-                q_img = QImage(
-                    frame_rgb.data,
-                    img_w,
-                    img_h,
-                    bytes_per_line,
-                    QImage.Format.Format_RGB888,
-                ).copy()
+                # Skip expensive BGR->RGB and QImage copy when minimized to system tray
+                if preview_enabled:
+                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    img_h, img_w, channels = frame_rgb.shape
+                    bytes_per_line = channels * img_w
+                    q_img = QImage(
+                        frame_rgb.data,
+                        img_w,
+                        img_h,
+                        bytes_per_line,
+                        QImage.Format.Format_RGB888,
+                    ).copy()
+                else:
+                    q_img = QImage()
 
                 self.frame_ready.emit(q_img, raw_pose, filtered_pose)
 
                 # Elapsed-aware frame pacing:
                 # For live physical cameras whose cap.read() already blocks to pace
                 # hardware delivery, skip artificial time.sleep() unless target_fps
-                # explicitly throttles below the camera's actual rate (avoids Windows
-                # timer-granularity jitter and added latency).
-                target_fps = max(5, int(settings_snap.fps))
+                # explicitly throttles below the camera's actual rate (and never
+                # throttle in Low Latency mode).
                 elapsed = time.monotonic() - loop_start
                 sleep_sec = (1.0 / float(target_fps)) - elapsed
                 if self._source_mode == "camera":
                     cam_blocks = self._last_capture_read_sec >= 0.004
                     user_throttled = (
-                        self._camera_reported_fps > 0.0
+                        not settings_snap.low_latency_mode
+                        and self._camera_reported_fps > 0.0
                         and float(target_fps) < (self._camera_reported_fps - 2.0)
                     )
                     if (not cam_blocks or user_throttled) and sleep_sec > 0.002:
