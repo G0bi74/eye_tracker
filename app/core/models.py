@@ -243,12 +243,12 @@ class CalibrationProfile:
     def effective_head_comp_gain_x(self) -> float:
         """Return active horizontal (yaw) VOR gain, falling back to ``head_comp_gain``."""
         val = self.head_comp_gain_x if self.head_comp_gain_x is not None else self.head_comp_gain
-        return max(0.0, min(4.5, float(val)))
+        return max(0.0, min(3.5, float(val)))
 
     def effective_head_comp_gain_y(self) -> float:
         """Return active vertical (pitch) VOR gain, falling back to ``head_comp_gain``."""
         val = self.head_comp_gain_y if self.head_comp_gain_y is not None else self.head_comp_gain
-        return max(0.0, min(4.5, float(val)))
+        return max(0.0, min(3.5, float(val)))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize calibration profile to a JSON-compatible dictionary."""
@@ -364,11 +364,11 @@ class CalibrationProfile:
             if raw is None:
                 return None
             try:
-                return max(0.0, min(4.5, float(raw)))
+                return max(0.0, min(3.5, float(raw)))
             except (TypeError, ValueError):
                 return None
 
-        base_gain = max(0.0, min(4.5, _float("head_comp_gain", defaults.head_comp_gain)))
+        base_gain = max(0.0, min(3.5, _float("head_comp_gain", defaults.head_comp_gain)))
 
         return cls(
             ax=_float("ax", defaults.ax),

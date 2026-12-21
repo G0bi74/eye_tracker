@@ -122,22 +122,25 @@ class GazeDotCanvas(QWidget):
         self.tx: float = 0.5
         self.ty: float = 0.5
         self.label: str = ""
+        self.badge_text: str = ""
         self.phase: str = "settle"  # "settle" | "capture" | "vor_settle" | "vor_capture"
         self.progress: float = 0.0
         self._phase_started_at: float = 0.0
-        self._duration_sec: float = 0.55
+        self._duration_sec: float = 0.90
 
     def set_target(
         self,
         x: float,
         y: float,
         label: str,
-        duration_ms: int = 550,
+        duration_ms: int = 900,
         phase: str = "settle",
+        badge_text: str = "",
     ) -> None:
         self.tx = float(x)
         self.ty = float(y)
         self.label = str(label)
+        self.badge_text = str(badge_text)
         self.set_phase(phase=phase, duration_ms=duration_ms)
 
     def set_phase(self, phase: str, duration_ms: int) -> None:
@@ -181,8 +184,14 @@ class GazeDotCanvas(QWidget):
             painter.setBrush(QColor(254, 243, 199))
             painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
 
-            prompt = f"{self.label} — Skup wzrok na punkcie..."
-            prompt_color = QColor(251, 191, 36)
+            if self.badge_text:
+                badge_y = (cy - r_outer - 34) if self.ty > 0.8 else (cy + r_outer + 14)
+                badge_x = max(8, min(w - 88, cx - 40))
+                painter.setPen(QColor(251, 191, 36, 210))
+                painter.setFont(QFont("Segoe UI", 11, QFont.Bold))
+                painter.drawText(
+                    QRect(badge_x, badge_y, 80, 22), Qt.AlignCenter, self.badge_text
+                )
         elif self.phase == "vor_settle":
             # VOR Phase 1: Focus on center before head nod/turn capture
             painter.setPen(QPen(QColor(20, 184, 166, 240), 3))
@@ -193,8 +202,13 @@ class GazeDotCanvas(QWidget):
             painter.setBrush(QColor(204, 251, 241))
             painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
 
-            prompt = "Kompensacja głowy (VOR) — spójrz na środek..."
-            prompt_color = QColor(45, 212, 191)
+            painter.setPen(QColor(45, 212, 191))
+            painter.setFont(QFont("Segoe UI", 13, QFont.Bold))
+            painter.drawText(
+                QRect(0, max(16, cy - 82), w, 30),
+                Qt.AlignCenter,
+                "Skup wzrok na środkowej kropce...",
+            )
         elif self.phase == "vor_capture":
             # VOR Phase 2: Fixate on center while gently nodding/turning head
             painter.setPen(QPen(QColor(20, 184, 166, 240), 3))
@@ -217,11 +231,13 @@ class GazeDotCanvas(QWidget):
             painter.setBrush(QColor(255, 255, 255))
             painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
 
-            prompt = (
-                "Patrz CAŁY CZAS w kropkę i lekko pokiwaj głową "
-                "(góra–dół, lewo–prawo)..."
+            painter.setPen(QColor(204, 251, 241))
+            painter.setFont(QFont("Segoe UI", 13, QFont.Bold))
+            painter.drawText(
+                QRect(0, max(16, cy - 82), w, 30),
+                Qt.AlignCenter,
+                "Góra • Dół • Lewo • Prawo — patrz w kropkę",
             )
-            prompt_color = QColor(204, 251, 241)
         else:
             # Phase 2: Fixation capture — violet target ring + smooth green progress arc
             painter.setPen(QPen(QColor(120, 90, 230, 240), 3))
@@ -244,12 +260,14 @@ class GazeDotCanvas(QWidget):
             painter.setBrush(QColor(255, 255, 255))
             painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
 
-            prompt = f"{self.label} — Trzymaj wzrok nieruchomo (zbieranie próbek)..."
-            prompt_color = QColor(220, 220, 230)
-
-        painter.setPen(prompt_color)
-        painter.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        painter.drawText(QRect(0, h - 70, w, 35), Qt.AlignCenter, prompt)
+            if self.badge_text:
+                badge_y = (cy - r_outer - 34) if self.ty > 0.8 else (cy + r_outer + 14)
+                badge_x = max(8, min(w - 88, cx - 40))
+                painter.setPen(QColor(220, 220, 230, 210))
+                painter.setFont(QFont("Segoe UI", 11, QFont.Bold))
+                painter.drawText(
+                    QRect(badge_x, badge_y, 80, 22), Qt.AlignCenter, self.badge_text
+                )
 
         # Subtle top-right ESC hint drawn directly on the 1:1 fullscreen canvas
         esc_rect = QRect(max(16, w - 144), 16, 128, 28)
@@ -263,14 +281,14 @@ class GazeDotCanvas(QWidget):
 
 
 class CalibrationWizard(QDialog):
-    """3-step fullscreen 5- or 9-point gaze calibration wizard with two-phase targets."""
+    """3-step fullscreen 5- or 9-point gaze calibration wizard with calm VOR pause."""
 
     calibration_completed = Signal(object)  # emits CalibrationProfile
 
-    SETTLE_DURATION_MS: int = 550
-    CAPTURE_DURATION_MS: int = 1350
-    VOR_SETTLE_MS: int = 700
-    VOR_CAPTURE_MS: int = 4000
+    SETTLE_DURATION_MS: int = 900
+    CAPTURE_DURATION_MS: int = 1500
+    VOR_SETTLE_MS: int = 1000
+    VOR_CAPTURE_MS: int = 6000
 
     def __init__(
         self,
@@ -363,8 +381,17 @@ class CalibrationWizard(QDialog):
 
         self.init_ui()
 
-        # ESC key shortcut to abort calibration cleanly
+        # ESC key shortcut to abort calibration cleanly; Space/Enter starts VOR pause card
         self.esc_shortcut = QShortcut(QKeySequence("Escape"), self, self.reject)
+        self.vor_space_shortcut = QShortcut(
+            QKeySequence(Qt.Key_Space), self, self._on_vor_start_shortcut
+        )
+        self.vor_return_shortcut = QShortcut(
+            QKeySequence(Qt.Key_Return), self, self._on_vor_start_shortcut
+        )
+        self.vor_enter_shortcut = QShortcut(
+            QKeySequence(Qt.Key_Enter), self, self._on_vor_start_shortcut
+        )
 
         # Instance timers (stopped cleanly in _cleanup() on reject/close/accept)
         self.point_timer = QTimer(self)
@@ -472,11 +499,87 @@ class CalibrationWizard(QDialog):
         )
         p1_layout.addWidget(self.align_progress)
 
+        self.align_instructions = QLabel(
+            f"1. Najpierw spójrz kolejno na {self.num_points} punktów "
+            "(trzymaj głowę nieruchomo, ruszaj tylko oczami).<br>"
+            "2. Następnie na chwilę zatrzymamy się na środku na test ruchów głowy (VOR)."
+        )
+        self.align_instructions.setWordWrap(True)
+        self.align_instructions.setAlignment(Qt.AlignCenter)
+        self.align_instructions.setStyleSheet(
+            "font-size: 14px; color: #a1a1aa; background-color: #16171b; "
+            "border: 1px solid #27272a; border-radius: 8px; padding: 12px 20px; "
+            "max-width: 640px;"
+        )
+        p1_layout.addWidget(self.align_instructions)
+
         self.stack.addWidget(self.page_align)
 
-        # ---- Step 2: Fullscreen Gaze Dots Canvas ----
+        # ---- Step 2A: Fullscreen Gaze Dots Canvas ----
         self.page_gaze = GazeDotCanvas(self)
         self.stack.addWidget(self.page_gaze)
+
+        # ---- Step 2B: Calm Pause & Instruction Card before VOR Step ----
+        self.page_vor_intro = QWidget()
+        p_vor_layout = QVBoxLayout(self.page_vor_intro)
+        p_vor_layout.setAlignment(Qt.AlignCenter)
+        p_vor_layout.setSpacing(22)
+
+        vor_card = QWidget()
+        vor_card.setMaximumWidth(640)
+        vor_card.setStyleSheet(
+            "background-color: #16171b; border: 1px solid #27272a; border-radius: 14px;"
+        )
+        vc_layout = QVBoxLayout(vor_card)
+        vc_layout.setContentsMargins(36, 32, 36, 32)
+        vc_layout.setSpacing(18)
+
+        vor_title = QLabel("Część 2: Kompensacja ruchów głowy (6 sekund)")
+        vor_title.setAlignment(Qt.AlignCenter)
+        vor_title.setStyleSheet(
+            "font-size: 22px; font-weight: bold; color: #2dd4bf; border: none;"
+        )
+        vc_layout.addWidget(vor_title)
+
+        vor_desc = QLabel(
+            "Za chwilę pojawi się kropka na środku ekranu.\n"
+            "Patrz CAŁY CZAS w kropkę i powoli kiwnij głową:\n"
+            "góra → dół → lewo → prawo (nie odrywaj wzroku od kropki)."
+        )
+        vor_desc.setWordWrap(True)
+        vor_desc.setAlignment(Qt.AlignCenter)
+        vor_desc.setStyleSheet(
+            "font-size: 16px; color: #e4e4e7; line-height: 1.6; border: none;"
+        )
+        vc_layout.addWidget(vor_desc)
+
+        vor_btns = QHBoxLayout()
+        vor_btns.setSpacing(14)
+        vor_btns.setAlignment(Qt.AlignCenter)
+
+        self.btn_vor_skip = QPushButton("Pomiń (użyj domyślnej)")
+        self.btn_vor_skip.setStyleSheet(
+            "background-color: #27272a; color: #d4d4d8; padding: 12px 24px;"
+        )
+        self.btn_vor_skip.clicked.connect(self._skip_vor_phase)
+        vor_btns.addWidget(self.btn_vor_skip)
+
+        self.btn_vor_start = QPushButton("Rozpocznij (6 s)")
+        self.btn_vor_start.setStyleSheet(
+            "background-color: #14b8a6; color: #042f2e; font-weight: bold; padding: 12px 28px;"
+        )
+        self.btn_vor_start.clicked.connect(self._start_vor_phase)
+        vor_btns.addWidget(self.btn_vor_start)
+
+        vc_layout.addLayout(vor_btns)
+
+        vor_hint = QLabel("Naciśnij [Spacja] lub [Enter], aby rozpocząć • [ESC] aby anulować")
+        vor_hint.setAlignment(Qt.AlignCenter)
+        vor_hint.setStyleSheet("font-size: 12px; color: #71717a; border: none;")
+        vc_layout.addWidget(vor_hint)
+
+        p_vor_layout.addWidget(vor_card)
+        self.stack.addWidget(self.page_vor_intro)
 
         # ---- Step 3: Results Summary Page ----
         self.page_result = QWidget()
@@ -667,7 +770,7 @@ class CalibrationWizard(QDialog):
         )
         self.step_progress.setValue(2)
         self._set_fullscreen_canvas_mode(True)
-        self.stack.setCurrentIndex(1)
+        self.stack.setCurrentWidget(self.page_gaze)
         self.current_point_idx = 0
         self.point_phase = "settle"
         self.skipped_blink_frames = 0
@@ -694,13 +797,14 @@ class CalibrationWizard(QDialog):
 
         if self.current_point_idx >= len(self.calibration_points):
             if self._use_6tuple_features:
-                self._start_vor_phase()
+                self._show_vor_intro()
             else:
                 self._finish_calibration()
             return
 
         # Phase 1: Gaze settling (amber ring, no samples collected)
         tx, ty, label = self.calibration_points[self.current_point_idx]
+        badge = f"{self.current_point_idx + 1}/{len(self.calibration_points)}"
         self.point_phase = "settle"
         self.page_gaze.set_target(
             tx,
@@ -708,20 +812,51 @@ class CalibrationWizard(QDialog):
             label,
             duration_ms=self.settle_duration_ms,
             phase="settle",
+            badge_text=badge,
         )
         self.point_timer.start(self.settle_duration_ms)
 
-    def _start_vor_phase(self) -> None:
-        """Start 0.7s settle + 4.0s center-dot head nod/turn VOR auto-calibration."""
+    def _show_vor_intro(self) -> None:
+        """Pause calmly on a centered instruction card before starting the 6s VOR step."""
         if self._cleaned_up:
             return
+        self.point_timer.stop()
+        self.point_phase = "vor_intro"
+        self.stack.setCurrentWidget(self.page_vor_intro)
+        self.btn_vor_start.setFocus()
+
+    def _on_vor_start_shortcut(self) -> None:
+        if (
+            self._cleaned_up
+            or self.current_step != 1
+            or self.point_phase != "vor_intro"
+        ):
+            return
+        if self.btn_vor_skip.hasFocus():
+            self._skip_vor_phase()
+        else:
+            self._start_vor_phase()
+
+    def _skip_vor_phase(self) -> None:
+        if self._cleaned_up or self.point_phase != "vor_intro":
+            return
+        self.vor_samples = []
+        self._finish_calibration()
+
+    def _start_vor_phase(self) -> None:
+        """Start 1.0s settle + 6.0s center-dot head nod/turn VOR auto-calibration."""
+        if self._cleaned_up or self.point_phase != "vor_intro":
+            return
+        self.vor_samples = []
         self.point_phase = "vor_settle"
+        self.stack.setCurrentWidget(self.page_gaze)
         self.page_gaze.set_target(
             0.50,
             0.50,
             "Kompensacja głowy (VOR)",
             duration_ms=self.vor_settle_ms,
             phase="vor_settle",
+            badge_text="",
         )
         self.point_timer.start(self.vor_settle_ms)
 
@@ -760,7 +895,7 @@ class CalibrationWizard(QDialog):
         self.current_step = 2
         self._set_fullscreen_canvas_mode(False)
         self.step_progress.setValue(3)
-        self.stack.setCurrentIndex(2)
+        self.stack.setCurrentWidget(self.page_result)
 
         self.fitted_profile = fit_gaze_calibration(
             self.target_samples,

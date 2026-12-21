@@ -871,12 +871,12 @@ class BeamEyeTrackerApp(QMainWindow):
         vor_x_pct = max(
             0,
             min(
-                400,
+                350,
                 int(round(self.settings.calibration.effective_head_comp_gain_x() * 100)),
             ),
         )
         self.sld_vor_gain_x = QSlider(Qt.Horizontal)
-        self.sld_vor_gain_x.setRange(0, 400)
+        self.sld_vor_gain_x.setRange(0, 350)
         self.sld_vor_gain_x.setValue(vor_x_pct)
         self.lbl_vor_gain_x = QLabel(f"{vor_x_pct}%")
         self.sld_vor_gain_x.valueChanged.connect(self.on_vor_gain_x_changed)
@@ -889,12 +889,12 @@ class BeamEyeTrackerApp(QMainWindow):
         vor_y_pct = max(
             0,
             min(
-                400,
+                350,
                 int(round(self.settings.calibration.effective_head_comp_gain_y() * 100)),
             ),
         )
         self.sld_vor_gain_y = QSlider(Qt.Horizontal)
-        self.sld_vor_gain_y.setRange(0, 400)
+        self.sld_vor_gain_y.setRange(0, 350)
         self.sld_vor_gain_y.setValue(vor_y_pct)
         self.lbl_vor_gain_y = QLabel(f"{vor_y_pct}%")
         self.sld_vor_gain_y.valueChanged.connect(self.on_vor_gain_y_changed)
@@ -1253,14 +1253,14 @@ class BeamEyeTrackerApp(QMainWindow):
         self._save_settings()
 
     def on_vor_gain_x_changed(self, value: int) -> None:
-        clamped = max(0, min(400, int(value)))
+        clamped = max(0, min(350, int(value)))
         self.lbl_vor_gain_x.setText(f"{clamped}%")
         self.settings.calibration.head_comp_gain_x = float(clamped) / 100.0
         self.gaze_overlay.set_calibration_profile(self.settings.calibration)
         self._save_settings()
 
     def on_vor_gain_y_changed(self, value: int) -> None:
-        clamped = max(0, min(400, int(value)))
+        clamped = max(0, min(350, int(value)))
         self.lbl_vor_gain_y.setText(f"{clamped}%")
         self.settings.calibration.head_comp_gain_y = float(clamped) / 100.0
         self.gaze_overlay.set_calibration_profile(self.settings.calibration)
@@ -1268,8 +1268,8 @@ class BeamEyeTrackerApp(QMainWindow):
 
     def _sync_vor_sliders(self) -> None:
         prof = self.settings.calibration
-        vor_x_pct = max(0, min(400, int(round(prof.effective_head_comp_gain_x() * 100))))
-        vor_y_pct = max(0, min(400, int(round(prof.effective_head_comp_gain_y() * 100))))
+        vor_x_pct = max(0, min(350, int(round(prof.effective_head_comp_gain_x() * 100))))
+        vor_y_pct = max(0, min(350, int(round(prof.effective_head_comp_gain_y() * 100))))
         if self.sld_vor_gain_x.value() != vor_x_pct:
             self.sld_vor_gain_x.blockSignals(True)
             self.sld_vor_gain_x.setValue(vor_x_pct)

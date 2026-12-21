@@ -20,7 +20,11 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from app.config.settings_store import AppSettings
 from app.core.calibration_math import apply_gaze_calibration
-from app.core.filters import GazeFixationFilter, create_gaze_screen_filter
+from app.core.filters import (
+    GazeFixationFilter,
+    OneEuroFilter,
+    create_gaze_screen_filter,
+)
 from app.core.models import CalibrationProfile, Pose6DoF
 
 
@@ -74,6 +78,22 @@ class GazeOverlayWindow(QWidget):
             smoothing=smoothing
         )
 
+        # Dedicated 1-Euro smoothing for raw head yaw/pitch before VOR compensation
+        self._yaw_filter: OneEuroFilter = OneEuroFilter(
+            min_cutoff=1.2,
+            beta=0.06,
+            d_cutoff=1.0,
+            adaptive_importance=0.5,
+            steady_speed_ref=6.0,
+        )
+        self._pitch_filter: OneEuroFilter = OneEuroFilter(
+            min_cutoff=1.2,
+            beta=0.06,
+            d_cutoff=1.0,
+            adaptive_importance=0.5,
+            steady_speed_ref=6.0,
+        )
+
         # Lightweight 60 Hz display interpolation timer (runs only while visible)
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(self.ANIM_INTERVAL_MS)
@@ -103,11 +123,13 @@ class GazeOverlayWindow(QWidget):
     def set_calibration_profile(
         self, profile: Optional[CalibrationProfile]
     ) -> None:
-        """Update the calibration profile and reset screen-coord fixation filter."""
+        """Update the calibration profile and reset screen & head-angle filters."""
         self.calibration_profile = (
             profile if profile is not None else CalibrationProfile()
         )
         self._screen_filter.reset()
+        self._yaw_filter.reset()
+        self._pitch_filter.reset()
 
     def set_appearance(
         self,
@@ -241,8 +263,16 @@ class GazeOverlayWindow(QWidget):
         and blendshape features to ``apply_gaze_calibration()``, filters through
         ``GazeFixationFilter``, and hands off to the 60 Hz interpolation timer.
         """
-        if not raw_pose.face_detected or raw_pose.is_blinking:
+        if not raw_pose.face_detected:
+            self._yaw_filter.reset()
+            self._pitch_filter.reset()
             return
+        if raw_pose.is_blinking:
+            return
+
+        now = time.monotonic()
+        smooth_yaw = self._yaw_filter.filter(now, raw_pose.yaw)
+        smooth_pitch = self._pitch_filter.filter(now, raw_pose.pitch)
 
         if self.calibration_profile.calibrated:
             raw_sx, raw_sy = apply_gaze_calibration(
@@ -250,8 +280,8 @@ class GazeOverlayWindow(QWidget):
                 raw_pose.gaze_y,
                 self.calibration_profile,
                 clamp=True,
-                yaw=raw_pose.yaw,
-                pitch=raw_pose.pitch,
+                yaw=smooth_yaw,
+                pitch=smooth_pitch,
                 eye_x=raw_pose.eye_gaze_x,
                 eye_y=raw_pose.eye_gaze_y,
                 blend_x=raw_pose.blend_gaze_x,
@@ -267,7 +297,7 @@ class GazeOverlayWindow(QWidget):
                 pitch=filtered_pose.pitch,
             )
 
-        sx, sy = self._screen_filter.filter_point(time.monotonic(), raw_sx, raw_sy)
+        sx, sy = self._screen_filter.filter_point(now, raw_sx, raw_sy)
         self._set_target_gaze(sx, sy)
 
     def paintEvent(self, event) -> None:

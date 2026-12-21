@@ -380,7 +380,7 @@ def fit_vor_head_gains(
     vor_samples: Sequence[Sequence[float]],
     target_xy: tuple[float, float] = (0.5, 0.5),
     min_angle_std_deg: float = 1.5,
-    max_gain: float = 4.5,
+    max_gain: float = 2.5,
     mad_z_thresh: float = 3.5,
 ) -> CalibrationProfile:
     """Empirically calibrate independent horizontal (yaw) and vertical (pitch) VOR head gains.

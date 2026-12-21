@@ -350,6 +350,22 @@ class TestSettingsStore(unittest.TestCase):
             self.assertAlmostEqual(legacy.effective_head_comp_gain_x(), 1.15, places=9)
             self.assertAlmostEqual(legacy.effective_head_comp_gain_y(), 1.15, places=9)
 
+            # Out-of-range VOR gains clamp safely to [0.0, 3.5]
+            clamped = CalibrationProfile.from_dict(
+                {
+                    "calibrated": True,
+                    "model_type": "eye_vor_linear",
+                    "head_comp_gain": 6.0,
+                    "head_comp_gain_x": -1.0,
+                    "head_comp_gain_y": 5.0,
+                }
+            )
+            self.assertAlmostEqual(clamped.head_comp_gain, 3.5, places=9)
+            self.assertAlmostEqual(clamped.head_comp_gain_x, 0.0, places=9)
+            self.assertAlmostEqual(clamped.head_comp_gain_y, 3.5, places=9)
+            self.assertAlmostEqual(clamped.effective_head_comp_gain_x(), 0.0, places=9)
+            self.assertAlmostEqual(clamped.effective_head_comp_gain_y(), 3.5, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

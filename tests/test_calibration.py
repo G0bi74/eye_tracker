@@ -717,9 +717,9 @@ class TestCalibrationMath(unittest.TestCase):
         self.assertTrue(profile.vor_calibrated)
         self.assertIsNotNone(profile.head_comp_gain_x)
         self.assertIsNotNone(profile.head_comp_gain_y)
-        self.assertGreater(profile.head_comp_gain_y, 1.8)
+        # Safe default auto-VOR ceiling max_gain=2.5 bounds gain_y <= 2.5
         self.assertGreaterEqual(profile.head_comp_gain_y, 2.2)
-        self.assertLessEqual(profile.head_comp_gain_y, 3.0)
+        self.assertLessEqual(profile.head_comp_gain_y, 2.5)
         self.assertGreaterEqual(profile.head_comp_gain_x, 0.6)
         self.assertLessEqual(profile.head_comp_gain_x, 1.3)
 
@@ -735,6 +735,22 @@ class TestCalibrationMath(unittest.TestCase):
                 )
                 self.assertGreaterEqual(sy, 0.43)
                 self.assertLessEqual(sy, 0.57)
+
+        # Extreme 5x pitch coupling (e.g. looking down at text during VOR step) must clamp safely to <= 2.5
+        extreme_vor = []
+        for k in range(60):
+            dpitch = 6.0 * math.sin(2.0 * math.pi * (k / 30.0))
+            ey = -3.0 + 2.0 * dpitch
+            by = max(-1.0, min(1.0, -0.10 + 0.24 * (2.0 * dpitch / 11.5)))
+            extreme_vor.append((0.0, ey, cal_yaw, cal_pitch + dpitch, 0.0, by))
+        clamped = fit_vor_head_gains(profile, extreme_vor)
+        self.assertIsNotNone(clamped.head_comp_gain_y)
+        self.assertLessEqual(clamped.head_comp_gain_y, 2.5)
+        self.assertAlmostEqual(clamped.head_comp_gain_y, 2.5, places=6)
+
+        # Explicit max_gain override still works cleanly
+        custom_cap = fit_vor_head_gains(profile, extreme_vor, max_gain=3.2)
+        self.assertAlmostEqual(custom_cap.head_comp_gain_y, 3.2, places=6)
 
     def test_fit_vor_head_gains_stationary_head_keeps_defaults(self) -> None:
         """When user holds head still during VOR step (std < 1.5 deg), default gains must not change."""
