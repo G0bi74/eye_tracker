@@ -1,0 +1,570 @@
+"""Fullscreen 5-point gaze calibration wizard consuming raw tracking poses.
+
+Collects per-target raw ``(gaze_x, gaze_y)`` samples, fits a least-squares affine
+model via ``app.core.calibration_math.fit_gaze_calibration()``, reports real
+RMSE accuracy metrics, and manages all timers/signal connections cleanly on exit.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Mapping, Optional
+
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.core.calibration_math import fit_gaze_calibration
+from app.core.models import CalibrationProfile, Pose6DoF, default_recenter_offsets
+
+
+def calibration_quality_label(profile: CalibrationProfile) -> tuple[str, str]:
+    """Return an honest Polish quality rating and hex color derived from ``rmse_deg``."""
+    if not profile.calibrated or profile.point_count <= 0:
+        return ("Nieudana — brak próbek twarzy", "#ef4444")
+    if profile.rmse_deg <= 1.5:
+        return ("Doskonała", "#22c55e")
+    if profile.rmse_deg <= 3.0:
+        return ("Dobra", "#38bdf8")
+    if profile.rmse_deg <= 5.0:
+        return ("Umiarkowana", "#f59e0b")
+    return ("Niska — zalecana powtórna kalibracja", "#ef4444")
+
+
+class GazeDotCanvas(QWidget):
+    """Fullscreen dark canvas drawing the pulsing gaze target and collection arc."""
+
+    def __init__(self, wizard: CalibrationWizard) -> None:
+        super().__init__(wizard)
+        self.wizard = wizard
+        self.tx: float = 0.5
+        self.ty: float = 0.5
+        self.label: str = ""
+        self.progress: float = 0.0
+        self._target_started_at: float = 0.0
+        self._duration_sec: float = 1.8
+
+    def set_target(
+        self,
+        x: float,
+        y: float,
+        label: str,
+        duration_ms: int = 1800,
+    ) -> None:
+        self.tx = float(x)
+        self.ty = float(y)
+        self.label = str(label)
+        self.progress = 0.0
+        self._duration_sec = max(0.1, float(duration_ms) / 1000.0)
+        self._target_started_at = time.monotonic()
+        self.update()
+
+    def update_progress(self) -> None:
+        if self._target_started_at > 0.0:
+            elapsed = time.monotonic() - self._target_started_at
+            self.progress = max(0.0, min(1.0, elapsed / self._duration_sec))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        w, h = self.width(), self.height()
+        painter.fillRect(0, 0, w, h, QColor(13, 14, 17))
+
+        cx = int(round(self.tx * w))
+        cy = int(round(self.ty * h))
+
+        pulse = 1.0 + 0.18 * math.sin(self.wizard.pulse_phase)
+        r_outer = int(round(32 * pulse))
+        r_inner = 8
+
+        # Target glow ring
+        painter.setPen(QPen(QColor(120, 90, 230, 240), 3))
+        painter.setBrush(QColor(120, 90, 230, 60))
+        painter.drawEllipse(QPoint(cx, cy), r_outer, r_outer)
+
+        # Progress circular arc tied to actual target dwell timer
+        span_angle = int(round(self.progress * 360 * 16))
+        painter.setPen(QPen(QColor(0, 230, 160), 5))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawArc(
+            cx - r_outer - 8,
+            cy - r_outer - 8,
+            (r_outer + 8) * 2,
+            (r_outer + 8) * 2,
+            90 * 16,
+            -span_angle,
+        )
+
+        # Inner bulls-eye dot
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
+
+        # Description text
+        painter.setPen(QColor(220, 220, 230))
+        painter.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        painter.drawText(
+            QRect(0, h - 70, w, 35),
+            Qt.AlignCenter,
+            f"{self.label} — Skup wzrok na pulsującym celu...",
+        )
+        painter.end()
+
+
+class CalibrationWizard(QDialog):
+    """3-step fullscreen gaze calibration wizard using raw pose samples."""
+
+    calibration_completed = Signal(object)  # emits CalibrationProfile
+
+    POINT_DURATION_MS: int = 1800
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        camera_worker=None,
+        screen_index: int = 0,
+        recenter_offsets: Optional[Mapping[str, float]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Kreator Kalibracji - Beam Eye Tracker")
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
+        self.setModal(True)
+
+        # Place fullscreen on the selected monitor
+        screens = QApplication.screens()
+        if screens:
+            idx = max(0, min(len(screens) - 1, int(screen_index)))
+            self.setGeometry(screens[idx].geometry())
+        else:
+            primary = QApplication.primaryScreen()
+            if primary is not None:
+                self.setGeometry(primary.geometry())
+
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #0d0e11;
+                color: #ffffff;
+            }
+            QLabel {
+                color: #e2e8f0;
+            }
+            QPushButton {
+                background-color: #785ae6;
+                color: #ffffff;
+                font-weight: bold;
+                border-radius: 8px;
+                padding: 12px 32px;
+                font-size: 15px;
+                border: none;
+            }
+            QPushButton:hover {
+                background-color: #8c6ff0;
+            }
+            QPushButton:disabled {
+                background-color: #27272a;
+                color: #71717a;
+            }
+            """
+        )
+
+        self.camera_worker = camera_worker
+        self._frame_connected: bool = False
+        self._cleaned_up: bool = False
+        self._initial_recenter_offsets: dict[str, float] = (
+            dict(recenter_offsets)
+            if recenter_offsets is not None
+            else default_recenter_offsets()
+        )
+
+        self.current_step: int = 0
+        self.current_point_idx: int = 0
+        self.hold_timer: int = 0
+        self.pulse_phase: float = 0.0
+        self.fitted_profile: CalibrationProfile = CalibrationProfile(
+            recenter_offsets=dict(self._initial_recenter_offsets)
+        )
+
+        # 5 Fullscreen Calibration Targets across screen center & corners
+        self.calibration_points: list[tuple[float, float, str]] = [
+            (0.50, 0.50, "Punkt 1: Środek ekranu"),
+            (0.10, 0.10, "Punkt 2: Górny lewy narożnik"),
+            (0.90, 0.10, "Punkt 3: Górny prawy narożnik"),
+            (0.90, 0.90, "Punkt 4: Dolny prawy narożnik"),
+            (0.10, 0.90, "Punkt 5: Dolny lewy narożnik"),
+        ]
+        # Per-target raw (gaze_x, gaze_y) sample buckets
+        self.target_samples: dict[tuple[float, float], list[tuple[float, float]]] = {}
+
+        self.init_ui()
+
+        # ESC key shortcut to abort calibration cleanly
+        self.esc_shortcut = QShortcut(QKeySequence("Escape"), self, self.reject)
+
+        # Instance timers (stopped cleanly in _cleanup() on reject/close/accept)
+        self.point_timer = QTimer(self)
+        self.point_timer.setSingleShot(True)
+        self.point_timer.timeout.connect(self.on_point_finished)
+
+        self.anim_timer = QTimer(self)
+        self.anim_timer.timeout.connect(self.update_animation)
+        self.anim_timer.start(30)
+
+        if self.camera_worker is not None:
+            self.camera_worker.frame_ready.connect(self.on_frame)
+            self._frame_connected = True
+
+    def init_ui(self) -> None:
+        self.layout_root = QVBoxLayout(self)
+        self.layout_root.setContentsMargins(50, 40, 50, 40)
+        self.layout_root.setSpacing(25)
+
+        # Top Bar with Step & ESC hint
+        top_bar = QHBoxLayout()
+        self.header_title = QLabel("BEAM EYE TRACKER — KALIBRACJA PEŁNOEKRANOWA")
+        self.header_title.setStyleSheet(
+            "font-size: 22px; font-weight: bold; color: #ffffff; letter-spacing: 1px;"
+        )
+        top_bar.addWidget(self.header_title)
+
+        top_bar.addStretch()
+
+        esc_hint = QLabel("Naciśnij [ESC], aby zamknąć")
+        esc_hint.setStyleSheet(
+            "font-size: 13px; color: #71717a; background-color: #1f2024; "
+            "padding: 6px 12px; border-radius: 6px;"
+        )
+        top_bar.addWidget(esc_hint)
+        self.layout_root.addLayout(top_bar)
+
+        # Stepper Progress Indicator
+        self.step_label = QLabel(
+            "Krok 1 z 3: Ustawienie pozycji głowy i twarzy przed kamerą"
+        )
+        self.step_label.setStyleSheet("font-size: 15px; color: #a1a1aa;")
+        self.step_label.setAlignment(Qt.AlignCenter)
+        self.layout_root.addWidget(self.step_label)
+
+        self.step_progress = QProgressBar()
+        self.step_progress.setFixedHeight(6)
+        self.step_progress.setRange(0, 3)
+        self.step_progress.setValue(1)
+        self.step_progress.setTextVisible(False)
+        self.step_progress.setStyleSheet(
+            """
+            QProgressBar {
+                background-color: #27272a;
+                border-radius: 3px;
+            }
+            QProgressBar::chunk {
+                background-color: #785ae6;
+                border-radius: 3px;
+            }
+            """
+        )
+        self.layout_root.addWidget(self.step_progress)
+
+        # Central Stacked Area
+        self.stack = QStackedWidget()
+        self.layout_root.addWidget(self.stack, 1)
+
+        # ---- Step 1: Alignment Page ----
+        self.page_align = QWidget()
+        p1_layout = QVBoxLayout(self.page_align)
+        p1_layout.setAlignment(Qt.AlignCenter)
+        p1_layout.setSpacing(20)
+
+        self.align_cam_view = QLabel()
+        self.align_cam_view.setFixedSize(560, 380)
+        self.align_cam_view.setStyleSheet(
+            "background-color: #16171a; border: 2px solid #3f3f46; border-radius: 12px;"
+        )
+        self.align_cam_view.setAlignment(Qt.AlignCenter)
+        p1_layout.addWidget(self.align_cam_view)
+
+        self.align_status = QLabel(
+            "Usiądź wygodnie na wprost ekranu i spójrz w obiektyw kamery."
+        )
+        self.align_status.setStyleSheet("font-size: 16px; color: #e4e4e7;")
+        self.align_status.setAlignment(Qt.AlignCenter)
+        p1_layout.addWidget(self.align_status)
+
+        self.align_progress = QProgressBar()
+        self.align_progress.setFixedSize(450, 12)
+        self.align_progress.setRange(0, 100)
+        self.align_progress.setValue(0)
+        self.align_progress.setTextVisible(False)
+        self.align_progress.setStyleSheet(
+            """
+            QProgressBar { background-color: #27272a; border-radius: 6px; }
+            QProgressBar::chunk { background-color: #22c55e; border-radius: 6px; }
+            """
+        )
+        p1_layout.addWidget(self.align_progress)
+
+        self.stack.addWidget(self.page_align)
+
+        # ---- Step 2: Fullscreen Gaze Dots Canvas ----
+        self.page_gaze = GazeDotCanvas(self)
+        self.stack.addWidget(self.page_gaze)
+
+        # ---- Step 3: Results Summary Page ----
+        self.page_result = QWidget()
+        p3_layout = QVBoxLayout(self.page_result)
+        p3_layout.setAlignment(Qt.AlignCenter)
+        p3_layout.setSpacing(20)
+
+        self.res_icon = QLabel("✓")
+        self.res_icon.setStyleSheet(
+            "font-size: 72px; color: #22c55e; font-weight: bold;"
+        )
+        self.res_icon.setAlignment(Qt.AlignCenter)
+        p3_layout.addWidget(self.res_icon)
+
+        self.res_title = QLabel("Kalibracja Pełnoekranowa Ukończona")
+        self.res_title.setStyleSheet(
+            "font-size: 24px; font-weight: bold; color: #ffffff;"
+        )
+        self.res_title.setAlignment(Qt.AlignCenter)
+        p3_layout.addWidget(self.res_title)
+
+        self.res_detail = QLabel("Obliczanie wyników kalibracji...")
+        self.res_detail.setStyleSheet(
+            "font-size: 16px; color: #d4d4d8; line-height: 1.8;"
+        )
+        self.res_detail.setAlignment(Qt.AlignCenter)
+        p3_layout.addWidget(self.res_detail)
+
+        self.stack.addWidget(self.page_result)
+
+        # Bottom Action Bar
+        bottom_box = QHBoxLayout()
+        self.btn_cancel = QPushButton("Anuluj (ESC)")
+        self.btn_cancel.setStyleSheet("background-color: #27272a; color: #a1a1aa;")
+        self.btn_cancel.clicked.connect(self.reject)
+        bottom_box.addWidget(self.btn_cancel)
+
+        bottom_box.addStretch()
+
+        self.btn_action = QPushButton("Przejdź do Kalibracji Wzroku")
+        self.btn_action.setEnabled(False)
+        self.btn_action.clicked.connect(self.on_action_clicked)
+        bottom_box.addWidget(self.btn_action)
+
+        self.layout_root.addLayout(bottom_box)
+
+    @Slot(QImage, object, object)
+    def on_frame(
+        self,
+        img: QImage,
+        raw_pose: Pose6DoF,
+        filtered_pose: Pose6DoF,
+    ) -> None:
+        """Consume raw pose strictly (never filtered/recalibrated pose)."""
+        if self._cleaned_up:
+            return
+
+        if self.current_step == 0:
+            pix = QPixmap.fromImage(img).scaled(
+                self.align_cam_view.size(),
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation,
+            )
+            painter = QPainter(pix)
+            painter.setRenderHint(QPainter.Antialiasing)
+            pen_color = (
+                QColor(34, 197, 94)
+                if raw_pose.face_detected
+                else QColor(239, 68, 68)
+            )
+            painter.setPen(QPen(pen_color, 3, Qt.DashLine))
+            painter.drawEllipse(pix.rect().center(), 95, 130)
+            painter.end()
+
+            self.align_cam_view.setPixmap(pix)
+
+            if (
+                raw_pose.face_detected
+                and abs(raw_pose.yaw) < 22.0
+                and abs(raw_pose.pitch) < 22.0
+            ):
+                self.hold_timer = min(100, self.hold_timer + 4)
+                self.align_status.setText(
+                    f"Twarz ustabilizowana! Trzymaj nieruchomo... ({self.hold_timer}%)"
+                )
+                self.align_status.setStyleSheet(
+                    "font-size: 16px; color: #22c55e; font-weight: bold;"
+                )
+                self.align_progress.setValue(self.hold_timer)
+                if self.hold_timer >= 100:
+                    self.btn_action.setEnabled(True)
+                    self.btn_action.setText("Rozpocznij Kalibrację Pełnoekranową")
+            else:
+                self.hold_timer = max(0, self.hold_timer - 2)
+                self.align_progress.setValue(self.hold_timer)
+                self.align_status.setText(
+                    "Dopasuj twarz do owalnej ramki na wprost kamery."
+                )
+                self.align_status.setStyleSheet("font-size: 16px; color: #f59e0b;")
+
+        elif self.current_step == 1:
+            if (
+                raw_pose.face_detected
+                and 0 <= self.current_point_idx < len(self.calibration_points)
+            ):
+                tx, ty, _ = self.calibration_points[self.current_point_idx]
+                key = (tx, ty)
+                self.target_samples.setdefault(key, []).append(
+                    (float(raw_pose.gaze_x), float(raw_pose.gaze_y))
+                )
+
+    def update_animation(self) -> None:
+        self.pulse_phase += 0.08
+        if self.current_step == 1:
+            self.page_gaze.update_progress()
+
+    def on_action_clicked(self) -> None:
+        if self.current_step == 0:
+            self.current_step = 1
+            self.step_label.setText(
+                "Krok 2 z 3: Skup wzrok kolejno na pulsujących punktach ekranu"
+            )
+            self.step_progress.setValue(2)
+            self.stack.setCurrentIndex(1)
+            self.btn_action.setVisible(False)
+            self.current_point_idx = 0
+            self.target_samples = {
+                (pt[0], pt[1]): [] for pt in self.calibration_points
+            }
+            self.advance_gaze_point()
+        elif self.current_step == 2:
+            if self.fitted_profile.calibrated:
+                self.calibration_completed.emit(self.fitted_profile)
+                self.accept()
+            else:
+                # Allow retrying calibration immediately when no face samples were captured
+                self.current_step = 1
+                self.step_label.setText(
+                    "Krok 2 z 3: Powtórzenie kalibracji — skup wzrok na punktach"
+                )
+                self.step_progress.setValue(2)
+                self.stack.setCurrentIndex(1)
+                self.btn_action.setVisible(False)
+                self.current_point_idx = 0
+                self.target_samples = {
+                    (pt[0], pt[1]): [] for pt in self.calibration_points
+                }
+                self.advance_gaze_point()
+
+    def advance_gaze_point(self) -> None:
+        if self._cleaned_up:
+            return
+
+        if self.current_point_idx >= len(self.calibration_points):
+            self._finish_calibration()
+            return
+
+        tx, ty, label = self.calibration_points[self.current_point_idx]
+        self.page_gaze.set_target(tx, ty, label, duration_ms=self.POINT_DURATION_MS)
+        self.point_timer.start(self.POINT_DURATION_MS)
+
+    def on_point_finished(self) -> None:
+        if self._cleaned_up or self.current_step != 1:
+            return
+        self.current_point_idx += 1
+        self.advance_gaze_point()
+
+    def _finish_calibration(self) -> None:
+        self.point_timer.stop()
+        self.current_step = 2
+        self.step_progress.setValue(3)
+        self.stack.setCurrentIndex(2)
+
+        self.fitted_profile = fit_gaze_calibration(
+            self.target_samples,
+            recenter_offsets=dict(self._initial_recenter_offsets),
+        )
+        total_samples = sum(len(v) for v in self.target_samples.values())
+        quality_text, quality_color = calibration_quality_label(self.fitted_profile)
+
+        if self.fitted_profile.calibrated:
+            self.step_label.setText("Krok 3 z 3: Kalibracja zakończona")
+            self.res_icon.setText("✓")
+            self.res_icon.setStyleSheet(
+                f"font-size: 72px; color: {quality_color}; font-weight: bold;"
+            )
+            self.res_title.setText("Kalibracja Pełnoekranowa Ukończona")
+            self.res_detail.setText(
+                f"Jakość dopasowania: <b style='color: {quality_color};'>{quality_text}</b><br>"
+                f"Zmierzony błąd kątowy (RMSE): <b>{self.fitted_profile.rmse_deg:.2f}°</b><br>"
+                f"Błąd znormalizowany ekranu: <b>{self.fitted_profile.rmse_norm * 100.0:.1f}%</b><br>"
+                f"Zebrane punkty: <b>{self.fitted_profile.point_count} / {len(self.calibration_points)}</b> "
+                f"(próbek: {total_samples})"
+            )
+            self.btn_action.setText("Zapisz i Zastosuj Profil")
+            self.btn_action.setEnabled(True)
+            self.btn_action.setVisible(True)
+        else:
+            self.step_label.setText(
+                "Krok 3 z 3: Nie zebrano wystarczających próbek twarzy"
+            )
+            self.res_icon.setText("!")
+            self.res_icon.setStyleSheet(
+                "font-size: 72px; color: #ef4444; font-weight: bold;"
+            )
+            self.res_title.setText("Kalibracja Nieudana")
+            self.res_detail.setText(
+                f"Jakość dopasowania: <b style='color: #ef4444;'>{quality_text}</b><br>"
+                f"Zebrane punkty: <b>0 / {len(self.calibration_points)}</b> (próbek: {total_samples})<br>"
+                "Upewnij się, że twarz jest dobrze widoczna w kamerze i spróbuj ponownie."
+            )
+            self.btn_action.setText("Spróbuj Ponownie")
+            self.btn_action.setEnabled(True)
+            self.btn_action.setVisible(True)
+
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        self.point_timer.stop()
+        self.anim_timer.stop()
+        if self._frame_connected and self.camera_worker is not None:
+            try:
+                self.camera_worker.frame_ready.disconnect(self.on_frame)
+            except (RuntimeError, TypeError):
+                pass
+            self._frame_connected = False
+
+    def accept(self) -> None:
+        self._cleanup()
+        super().accept()
+
+    def reject(self) -> None:
+        self._cleanup()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._cleanup()
+        super().closeEvent(event)

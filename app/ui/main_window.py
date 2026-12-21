@@ -1,0 +1,1089 @@
+"""Main Beam Eye Tracker PySide6 application window.
+
+Preserves the dark Polish UI theme and tab architecture while routing all
+camera access through ``CameraWorker``, persisting ``AppSettings`` via
+``SettingsStore``, and fixing all Etap 1 P0 defects.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtGui import QImage, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.config.mechanics_loader import MechanicsConfig, load_mechanics
+from app.config.settings_store import AppSettings, SettingsStore
+from app.core.models import CalibrationProfile, Pose6DoF
+from app.outputs.opentrack_udp import OpenTrackBroadcaster
+from app.tracking.camera_worker import CameraWorker
+from app.ui.calibration_wizard import CalibrationWizard, calibration_quality_label
+from app.ui.gaze_overlay import GazeOverlayWindow
+from app.ui.widgets import HeadOrientationGizmo, VideoPreviewWidget
+
+
+class BeamEyeTrackerApp(QMainWindow):
+    """Main desktop application window for Beam Eye Tracker."""
+
+    def __init__(
+        self,
+        screenshot_path: Optional[str] = None,
+        video_path: Optional[str] = None,
+        sim_mode: bool = False,
+        settings_path: Optional[str] = None,
+    ) -> None:
+        super().__init__()
+        self.screenshot_path: Optional[str] = screenshot_path
+        self.video_path: Optional[str] = video_path
+        self.force_sim_mode: bool = bool(sim_mode)
+        self._persist_allowed: bool = (
+            screenshot_path is None or settings_path is not None
+        )
+        self._closed: bool = False
+
+        self.setWindowTitle("Beam Eye Tracker (Full Unlocked Edition)")
+        self.resize(1120, 740)
+
+        # Load decompiled mechanics constants and user settings
+        self.mechanics: MechanicsConfig = load_mechanics()
+        self.settings_store: SettingsStore = SettingsStore(
+            path=settings_path,
+            mechanics=self.mechanics,
+        )
+        self.settings: AppSettings = self.settings_store.load()
+
+        # Core Services (no cv2.VideoCapture on GUI thread!)
+        self.broadcaster: OpenTrackBroadcaster = OpenTrackBroadcaster(
+            host=self.settings.udp_host,
+            port=self.settings.udp_port,
+            enabled=self.settings.udp_enabled,
+        )
+        self.camera_worker: CameraWorker = CameraWorker(
+            settings=self.settings,
+            mechanics=self.mechanics,
+            video_path=self.video_path,
+            sim_mode=self.force_sim_mode,
+        )
+        self.gaze_overlay: GazeOverlayWindow = GazeOverlayWindow(
+            screen_index=self.settings.overlay_screen_index,
+            calibration_profile=self.settings.calibration,
+        )
+
+        # Runtime UI State
+        self.is_tracking_paused: bool = False
+        self.current_raw_pose: Pose6DoF = Pose6DoF()
+        self.current_pose: Pose6DoF = Pose6DoF()
+        self._screenshot_timer: Optional[QTimer] = None
+
+        self.apply_theme()
+        self.init_ui()
+        self.setup_hotkeys()
+        self._sync_calibration_badges()
+
+        # Sync gaze overlay appearance and startup visibility (hidden in headless --screenshot mode)
+        self.gaze_overlay.apply_settings(
+            self.settings,
+            allow_show=(self.screenshot_path is None),
+        )
+
+        # Connect Worker Signals
+        self.camera_worker.frame_ready.connect(self.on_frame_received)
+        self.camera_worker.camera_status.connect(self.on_camera_status)
+        self.camera_worker.cameras_enumerated.connect(self.on_cameras_enumerated)
+        self.camera_worker.recenter_applied.connect(self.on_recenter_applied)
+        self.camera_worker.start()
+
+        # Enumerate physical cameras on worker thread (skip in --sim / --video mode)
+        if not self.force_sim_mode and not self.video_path:
+            self.camera_worker.request_enumerate_cameras()
+
+        # Headless Screenshot Mode Handling
+        if self.screenshot_path:
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            self.setWindowFlags(
+                self.windowFlags()
+                | Qt.WindowDoesNotAcceptFocus
+                | Qt.WindowStaysOnBottomHint
+            )
+            self._screenshot_timer = QTimer(self)
+            self._screenshot_timer.setSingleShot(True)
+            self._screenshot_timer.timeout.connect(self.perform_screenshot_and_exit)
+            self._screenshot_timer.start(1800)
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(
+            """
+            QMainWindow {
+                background-color: #121316;
+            }
+            QWidget {
+                background-color: #121316;
+                color: #e2e8f0;
+                font-family: 'Segoe UI', Arial, sans-serif;
+            }
+            QTabWidget::pane {
+                border: 1px solid #27272a;
+                background-color: #16171b;
+                border-radius: 8px;
+            }
+            QTabBar::tab {
+                background-color: #18191d;
+                color: #a1a1aa;
+                padding: 10px 22px;
+                font-size: 13px;
+                font-weight: bold;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                margin-right: 4px;
+            }
+            QTabBar::tab:selected {
+                background-color: #27272a;
+                color: #ffffff;
+                border-bottom: 3px solid #785ae6;
+            }
+            QGroupBox {
+                border: 1px solid #27272a;
+                border-radius: 8px;
+                margin-top: 14px;
+                padding-top: 14px;
+                font-weight: bold;
+                color: #ffffff;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 14px;
+                padding: 0 6px;
+                color: #785ae6;
+            }
+            QPushButton {
+                background-color: #27272a;
+                color: #ffffff;
+                border-radius: 6px;
+                padding: 8px 16px;
+                font-weight: bold;
+                border: 1px solid #3f3f46;
+            }
+            QPushButton:hover {
+                background-color: #3f3f46;
+                border-color: #785ae6;
+            }
+            QPushButton#PrimaryBtn {
+                background-color: #785ae6;
+                border: none;
+                color: #ffffff;
+            }
+            QPushButton#PrimaryBtn:hover {
+                background-color: #8c6ff0;
+            }
+            QSlider::groove:horizontal {
+                height: 6px;
+                background: #27272a;
+                border-radius: 3px;
+            }
+            QSlider::sub-page:horizontal {
+                background: #785ae6;
+                border-radius: 3px;
+            }
+            QSlider::handle:horizontal {
+                background: #ffffff;
+                width: 16px;
+                margin-top: -5px;
+                margin-bottom: -5px;
+                border-radius: 8px;
+            }
+            QComboBox, QLineEdit, QSpinBox {
+                background-color: #1f2024;
+                border: 1px solid #3f3f46;
+                border-radius: 6px;
+                padding: 6px 12px;
+                color: #ffffff;
+            }
+            QCheckBox {
+                spacing: 8px;
+                font-size: 13px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid #3f3f46;
+                background-color: #1f2024;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #785ae6;
+                border-color: #785ae6;
+            }
+            """
+        )
+
+    def init_ui(self) -> None:
+        main_widget = QWidget()
+        self.setCentralWidget(main_widget)
+        root_layout = QVBoxLayout(main_widget)
+        root_layout.setContentsMargins(18, 14, 18, 14)
+        root_layout.setSpacing(12)
+
+        # Top Bar
+        top_bar = QHBoxLayout()
+        title_label = QLabel("BEAM EYE TRACKER")
+        title_label.setStyleSheet(
+            "font-size: 19px; font-weight: 900; letter-spacing: 1px; color: #ffffff;"
+        )
+        top_bar.addWidget(title_label)
+
+        sub_label = QLabel("PRO GAMING & ACCESSIBILITY")
+        sub_label.setStyleSheet(
+            "font-size: 11px; font-weight: bold; color: #785ae6; padding-left: 8px;"
+        )
+        top_bar.addWidget(sub_label)
+
+        top_bar.addStretch()
+
+        # Telemetry & Status Badges (FPS synced with AppSettings.fps)
+        self.badge_fps = QLabel(f"FPS: {self.settings.fps}")
+        self.badge_fps.setStyleSheet(
+            "background-color: #1f2024; padding: 4px 10px; border-radius: 4px; font-size: 11px;"
+        )
+        top_bar.addWidget(self.badge_fps)
+
+        self.badge_calib = QLabel("● NIESKALIBROWANO")
+        self.badge_calib.setStyleSheet(
+            "background-color: #451a03; color: #f59e0b; padding: 4px 10px; "
+            "border-radius: 4px; font-weight: bold; font-size: 11px;"
+        )
+        top_bar.addWidget(self.badge_calib)
+
+        self.btn_recenter = QPushButton("Wyśrodkuj (F12)")
+        self.btn_recenter.clicked.connect(self.recenter_tracking)
+        top_bar.addWidget(self.btn_recenter)
+
+        self.btn_pause = QPushButton("Pauza (F11)")
+        self.btn_pause.clicked.connect(self.toggle_pause)
+        top_bar.addWidget(self.btn_pause)
+
+        root_layout.addLayout(top_bar)
+
+        # Primary Tabs: GENERAL and FEATURES
+        self.nav_tabs = QTabWidget()
+        root_layout.addWidget(self.nav_tabs, 1)
+
+        # ---------------- Tab 1: GENERAL ----------------
+        tab_general = QWidget()
+        tab_gen_layout = QHBoxLayout(tab_general)
+        tab_gen_layout.setContentsMargins(12, 12, 12, 12)
+        tab_gen_layout.setSpacing(14)
+
+        preview_box = QVBoxLayout()
+        self.video_preview = VideoPreviewWidget()
+        preview_box.addWidget(self.video_preview, 1)
+
+        chk_box = QHBoxLayout()
+        self.chk_mesh = QCheckBox("Rysuj Siatkę Twarzy (Mesh)")
+        self.chk_mesh.setChecked(True)
+        self.chk_mesh.toggled.connect(
+            lambda v: setattr(self.video_preview, "draw_mesh", v)
+        )
+        chk_box.addWidget(self.chk_mesh)
+
+        self.chk_gaze_ray = QCheckBox("Wektor Wzroku")
+        self.chk_gaze_ray.setChecked(True)
+        self.chk_gaze_ray.toggled.connect(
+            lambda v: setattr(self.video_preview, "draw_gaze_ray", v)
+        )
+        chk_box.addWidget(self.chk_gaze_ray)
+        preview_box.addLayout(chk_box)
+
+        tab_gen_layout.addLayout(preview_box, 6)
+
+        # Right Column: Sub-Tabs
+        self.gen_subtabs = QTabWidget()
+        self.gen_subtabs.addTab(self.create_tracker_subtab(), "Tracker")
+        self.gen_subtabs.addTab(self.create_camera_subtab(), "Kamera")
+        self.gen_subtabs.addTab(self.create_general_subtab(), "Ogólne")
+        self.gen_subtabs.addTab(self.create_performance_subtab(), "Wydajność")
+        self.gen_subtabs.addTab(self.create_hotkeys_subtab(), "Klawisze")
+        tab_gen_layout.addWidget(self.gen_subtabs, 4)
+
+        self.nav_tabs.addTab(tab_general, "GENERAL")
+
+        # ---------------- Tab 2: FEATURES ----------------
+        tab_features = QWidget()
+        tab_feat_layout = QHBoxLayout(tab_features)
+        tab_feat_layout.setContentsMargins(12, 12, 12, 12)
+
+        self.feat_subtabs = QTabWidget()
+        self.feat_subtabs.addTab(self.create_ingame_subtab(), "Kamera w Grze (6DoF)")
+        self.feat_subtabs.addTab(
+            self.create_game_conn_subtab(), "Połączenie z Grą (UDP)"
+        )
+        self.feat_subtabs.addTab(self.create_overlay_subtab(), "Nakładka Wzroku")
+        self.feat_subtabs.addTab(
+            self.create_productivity_subtab(), "Produktywność i Prywatność"
+        )
+        tab_feat_layout.addWidget(self.feat_subtabs)
+
+        self.nav_tabs.addTab(tab_features, "FEATURES")
+
+        # Bottom Status Bar
+        status_bar = QHBoxLayout()
+        self.lbl_cam_status = QLabel("Kamera: Inicjalizacja...")
+        self.lbl_cam_status.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        status_bar.addWidget(self.lbl_cam_status)
+
+        status_bar.addStretch()
+
+        self.lbl_udp_status = QLabel()
+        self.lbl_udp_status.setStyleSheet(
+            "color: #22c55e; font-size: 12px; font-weight: bold;"
+        )
+        self._refresh_udp_labels()
+        status_bar.addWidget(self.lbl_udp_status)
+
+        root_layout.addLayout(status_bar)
+
+    # ---------------- Subtabs Implementations ----------------
+
+    def create_tracker_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(12)
+
+        grp_calib = QGroupBox("Kalibracja Wzroku i Pozycji")
+        calib_layout = QVBoxLayout(grp_calib)
+
+        self.lbl_calib_state = QLabel()
+        self.lbl_calib_state.setWordWrap(True)
+        calib_layout.addWidget(self.lbl_calib_state)
+
+        self.btn_start_calib = QPushButton("Rozpocznij Kalibrację Pełnoekranową")
+        self.btn_start_calib.setObjectName("PrimaryBtn")
+        self.btn_start_calib.clicked.connect(self.open_calibration_wizard)
+        calib_layout.addWidget(self.btn_start_calib)
+
+        layout.addWidget(grp_calib)
+
+        grp_gizmo = QGroupBox("Orientacja Głowy (6DoF Live)")
+        gizmo_layout = QHBoxLayout(grp_gizmo)
+
+        self.gizmo = HeadOrientationGizmo()
+        gizmo_layout.addWidget(self.gizmo)
+
+        self.lbl_telemetry = QLabel(
+            "Yaw:   +0.0°\nPitch: +0.0°\nRoll:  +0.0°\n"
+            "X:     +0.0 cm\nY:     +0.0 cm\nZ:     +0.0 cm"
+        )
+        self.lbl_telemetry.setStyleSheet(
+            "font-family: monospace; font-size: 12px; color: #38bdf8;"
+        )
+        gizmo_layout.addWidget(self.lbl_telemetry, 1)
+
+        layout.addWidget(grp_gizmo)
+        layout.addStretch()
+        return w
+
+    def create_camera_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(12)
+
+        grp = QGroupBox("Ustawienia Urządzenia Kamery")
+        g_layout = QVBoxLayout(grp)
+
+        g_layout.addWidget(QLabel("Wybór Urządzenia Wideo:"))
+        self.cb_cameras = QComboBox()
+        if self.force_sim_mode:
+            self.cb_cameras.addItem("Tryb symulacji (--sim)", -1)
+        elif self.video_path:
+            self.cb_cameras.addItem(f"Plik wideo: {os.path.basename(self.video_path)}", -1)
+        else:
+            self.cb_cameras.addItem("Wyszukiwanie kamer...", -1)
+        self.cb_cameras.currentIndexChanged.connect(self.on_camera_selected)
+        g_layout.addWidget(self.cb_cameras)
+
+        btn_refresh_cams = QPushButton("Odśwież Listę Kamer")
+        btn_refresh_cams.clicked.connect(self.request_camera_refresh)
+        g_layout.addWidget(btn_refresh_cams)
+
+        g_layout.addWidget(QLabel("Rozdzielczość / Częstotliwość (FPS):"))
+        self.cb_fps = QComboBox()
+        self.cb_fps.addItem("60 FPS (Zalecane)", 60)
+        self.cb_fps.addItem("30 FPS (Standard)", 30)
+        fps_idx = self.cb_fps.findData(self.settings.fps)
+        if fps_idx < 0:
+            self.cb_fps.addItem(f"{self.settings.fps} FPS (Własne)", self.settings.fps)
+            fps_idx = self.cb_fps.count() - 1
+        self.cb_fps.setCurrentIndex(fps_idx)
+        self.cb_fps.currentIndexChanged.connect(self.on_fps_changed)
+        g_layout.addWidget(self.cb_fps)
+
+        g_layout.addWidget(QLabel("Pozycja Kamery:"))
+        self.cb_cam_pos = QComboBox()
+        self.cb_cam_pos.addItem("Na górze monitora (Top)", "top")
+        self.cb_cam_pos.addItem("Na dole monitora (Bottom)", "bottom")
+        pos_idx = self.cb_cam_pos.findData(self.settings.camera_position)
+        if pos_idx >= 0:
+            self.cb_cam_pos.setCurrentIndex(pos_idx)
+        self.cb_cam_pos.currentIndexChanged.connect(self.on_camera_position_changed)
+        g_layout.addWidget(self.cb_cam_pos)
+
+        g_layout.addWidget(QLabel("Kąt nachylenia kamery (Tilt):"))
+        self.sld_tilt = QSlider(Qt.Horizontal)
+        self.sld_tilt.setRange(-30, 30)
+        self.sld_tilt.setValue(int(round(self.settings.camera_tilt_deg)))
+        self.lbl_tilt_val = QLabel(f"{int(round(self.settings.camera_tilt_deg))}°")
+        self.sld_tilt.valueChanged.connect(self.on_tilt_changed)
+        t_box = QHBoxLayout()
+        t_box.addWidget(self.sld_tilt)
+        t_box.addWidget(self.lbl_tilt_val)
+        g_layout.addLayout(t_box)
+
+        self.chk_mirror = QCheckBox("Odbicie lustrzane podglądu (Mirror)")
+        self.chk_mirror.setChecked(self.settings.mirror)
+        self.chk_mirror.toggled.connect(self.on_mirror_toggled)
+        g_layout.addWidget(self.chk_mirror)
+
+        self.chk_test_mode = QCheckBox(
+            "Włącz tryb testowy / symulację (jeśli brak kamerki)"
+        )
+        self.chk_test_mode.setChecked(self.force_sim_mode)
+        self.chk_test_mode.toggled.connect(self.on_test_mode_toggled)
+        g_layout.addWidget(self.chk_test_mode)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    def create_general_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        grp = QGroupBox("Opcje Aplikacji")
+        g_layout = QVBoxLayout(grp)
+
+        chk_boot = QCheckBox("Uruchamiaj z systemem Windows")
+        chk_boot.setChecked(True)
+        g_layout.addWidget(chk_boot)
+
+        chk_tray = QCheckBox("Minimalizuj do zasobnika systemowego (Tray)")
+        chk_tray.setChecked(True)
+        g_layout.addWidget(chk_tray)
+
+        g_layout.addWidget(QLabel("Język interfejsu:"))
+        cb_lang = QComboBox()
+        cb_lang.addItems(["Polski (Domyślny)", "English", "Deutsch", "Français"])
+        g_layout.addWidget(cb_lang)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    def create_performance_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        grp = QGroupBox("Optymalizacja & AI")
+        g_layout = QVBoxLayout(grp)
+
+        chk_low_lat = QCheckBox(
+            "Tryb ultraniskiego opóźnienia (Low Latency Mode)"
+        )
+        chk_low_lat.setChecked(True)
+        g_layout.addWidget(chk_low_lat)
+
+        g_layout.addWidget(QLabel("Profil obciążenia CPU AI:"))
+        cb_perf = QComboBox()
+        cb_perf.addItems(
+            [
+                "Eco (Maksymalna oszczędność baterii)",
+                "Zbalansowany",
+                "Wysoka wydajność (Gaming)",
+            ]
+        )
+        cb_perf.setCurrentIndex(2)
+        g_layout.addWidget(cb_perf)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    def create_hotkeys_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        grp = QGroupBox("Skróty Klawiszowe")
+        g_layout = QGridLayout(grp)
+
+        g_layout.addWidget(QLabel("Wyśrodkowanie śledzenia:"), 0, 0)
+        g_layout.addWidget(QLabel("<b>F12</b>"), 0, 1)
+
+        g_layout.addWidget(QLabel("Wstrzymanie / Wznowienie:"), 1, 0)
+        g_layout.addWidget(QLabel("<b>F11</b>"), 1, 1)
+
+        g_layout.addWidget(QLabel("Przełącznik nakładki wzroku:"), 2, 0)
+        g_layout.addWidget(QLabel("<b>F10</b>"), 2, 1)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    def create_ingame_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setSpacing(12)
+
+        grp = QGroupBox(
+            f"Czułość i Nieliniowe Krzywe Reakcji "
+            f"(Limity: ±{self.mechanics.head_yaw_max_output:.0f}° / "
+            f"±{self.mechanics.head_pitch_max_output:.0f}° / "
+            f"±{self.mechanics.head_roll_max_output:.0f}°)"
+        )
+        g_layout = QVBoxLayout(grp)
+
+        g_layout.addWidget(QLabel("Czułość Śledzenia Głowy (Head Sensitivity):"))
+        self.sld_h_sens = QSlider(Qt.Horizontal)
+        self.sld_h_sens.setRange(20, 250)
+        self.sld_h_sens.setValue(int(round(self.settings.head_sensitivity * 100)))
+        self.lbl_h_sens = QLabel(f"{self.settings.head_sensitivity:.2f}x")
+        self.sld_h_sens.valueChanged.connect(self.on_head_sensitivity_changed)
+        b1 = QHBoxLayout()
+        b1.addWidget(self.sld_h_sens)
+        b1.addWidget(self.lbl_h_sens)
+        g_layout.addLayout(b1)
+
+        g_layout.addWidget(QLabel("Czułość Śledzenia Wzroku (Eye Sensitivity):"))
+        self.sld_e_sens = QSlider(Qt.Horizontal)
+        self.sld_e_sens.setRange(20, 250)
+        self.sld_e_sens.setValue(int(round(self.settings.eye_sensitivity * 100)))
+        self.lbl_e_sens = QLabel(f"{self.settings.eye_sensitivity:.2f}x")
+        self.sld_e_sens.valueChanged.connect(self.on_eye_sensitivity_changed)
+        b2 = QHBoxLayout()
+        b2.addWidget(self.sld_e_sens)
+        b2.addWidget(self.lbl_e_sens)
+        g_layout.addLayout(b2)
+
+        g_layout.addWidget(QLabel("Martwa Strefa (Deadzone):"))
+        self.sld_dz = QSlider(Qt.Horizontal)
+        self.sld_dz.setRange(0, 100)
+        self.sld_dz.setValue(int(round(self.settings.deadzone_rot * 10)))
+        self.lbl_dz = QLabel(f"{self.settings.deadzone_rot:.1f}°")
+        self.sld_dz.valueChanged.connect(self.on_deadzone_changed)
+        b3 = QHBoxLayout()
+        b3.addWidget(self.sld_dz)
+        b3.addWidget(self.lbl_dz)
+        g_layout.addLayout(b3)
+
+        g_layout.addWidget(QLabel("Wygładzanie Filtru 1-Euro (Smoothing):"))
+        self.sld_smooth = QSlider(Qt.Horizontal)
+        self.sld_smooth.setRange(0, 100)
+        self.sld_smooth.setValue(int(round(self.settings.smoothing * 100)))
+        self.lbl_smooth = QLabel(f"{int(round(self.settings.smoothing * 100))}%")
+        self.sld_smooth.valueChanged.connect(self.on_smoothing_changed)
+        b4 = QHBoxLayout()
+        b4.addWidget(self.sld_smooth)
+        b4.addWidget(self.lbl_smooth)
+        g_layout.addLayout(b4)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    def create_game_conn_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        grp = QGroupBox("Transmisja Telemetrii do Gier (OpenTrack UDP)")
+        g_layout = QVBoxLayout(grp)
+        g_layout.setSpacing(10)
+
+        self.chk_udp_enable = QCheckBox(
+            "Włącz nadawanie OpenTrack UDP Socket (6DoF <6d)"
+        )
+        self.chk_udp_enable.setChecked(self.settings.udp_enabled)
+        self.chk_udp_enable.toggled.connect(self.on_udp_enabled_toggled)
+        g_layout.addWidget(self.chk_udp_enable)
+
+        endpoint_grid = QGridLayout()
+        endpoint_grid.addWidget(QLabel("Host docelowy (IP):"), 0, 0)
+        self.edit_udp_host = QLineEdit(self.settings.udp_host)
+        self.edit_udp_host.setPlaceholderText("127.0.0.1")
+        self.edit_udp_host.editingFinished.connect(self.on_udp_endpoint_changed)
+        endpoint_grid.addWidget(self.edit_udp_host, 0, 1)
+
+        endpoint_grid.addWidget(QLabel("Port UDP:"), 1, 0)
+        self.spin_udp_port = QSpinBox()
+        self.spin_udp_port.setRange(1, 65535)
+        self.spin_udp_port.setValue(self.settings.udp_port)
+        self.spin_udp_port.valueChanged.connect(self.on_udp_endpoint_changed)
+        endpoint_grid.addWidget(self.spin_udp_port, 1, 1)
+
+        endpoint_grid.addWidget(QLabel("Zachowanie przy utracie twarzy:"), 2, 0)
+        self.cb_lost_face_mode = QComboBox()
+        self.cb_lost_face_mode.addItem("Utrzymaj ostatnią pozycję (Hold)", "hold")
+        self.cb_lost_face_mode.addItem("Wyśrodkuj do zera (Center)", "center")
+        lost_idx = self.cb_lost_face_mode.findData(self.settings.lost_face_mode)
+        if lost_idx >= 0:
+            self.cb_lost_face_mode.setCurrentIndex(lost_idx)
+        self.cb_lost_face_mode.currentIndexChanged.connect(
+            self.on_lost_face_mode_changed
+        )
+        endpoint_grid.addWidget(self.cb_lost_face_mode, 2, 1)
+
+        g_layout.addLayout(endpoint_grid)
+
+        chk_ft = QCheckBox("Włącz Emulację TrackIR / FreeTrack 2.0 Enhanced")
+        chk_ft.setChecked(False)
+        chk_ft.setEnabled(False)
+        chk_ft.setToolTip("Planowane w kolejnym etapie rozwoju.")
+        g_layout.addWidget(chk_ft)
+
+        self.lbl_udp_counter = QLabel(
+            "Wysłano pakietów UDP: 0 | Format: 48 bajtów Little-Endian (6 x double)"
+        )
+        self.lbl_udp_counter.setStyleSheet(
+            "color: #38bdf8; font-size: 13px; font-weight: bold;"
+        )
+        g_layout.addWidget(self.lbl_udp_counter)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    def create_overlay_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        grp = QGroupBox("Konfiguracja Bańki Wzroku (Gaze Overlay)")
+        g_layout = QVBoxLayout(grp)
+        g_layout.setSpacing(10)
+
+        self.chk_ov_show = QCheckBox("Wyświetlaj nakładkę wzroku na pulpicie (F10)")
+        self.chk_ov_show.setChecked(self.settings.overlay_enabled)
+        self.chk_ov_show.toggled.connect(self.set_overlay_enabled)
+        g_layout.addWidget(self.chk_ov_show)
+
+        g_layout.addWidget(QLabel("Monitor dla nakładki i kalibracji:"))
+        self.cb_overlay_screen = QComboBox()
+        screens = QApplication.screens()
+        if screens:
+            for idx, scr in enumerate(screens):
+                geo = scr.geometry()
+                name = scr.name() or f"Monitor {idx + 1}"
+                self.cb_overlay_screen.addItem(
+                    f"Ekran {idx + 1}: {name} ({geo.width()}x{geo.height()})", idx
+                )
+        else:
+            self.cb_overlay_screen.addItem("Ekran 1 (Domyślny)", 0)
+        scr_idx = self.cb_overlay_screen.findData(self.settings.overlay_screen_index)
+        if scr_idx >= 0:
+            self.cb_overlay_screen.setCurrentIndex(scr_idx)
+        self.cb_overlay_screen.currentIndexChanged.connect(
+            self.on_overlay_screen_changed
+        )
+        g_layout.addWidget(self.cb_overlay_screen)
+
+        g_layout.addWidget(QLabel("Rozmiar bańki (Promień):"))
+        self.sld_r = QSlider(Qt.Horizontal)
+        self.sld_r.setRange(15, 120)
+        self.sld_r.setValue(self.settings.overlay_radius)
+        self.lbl_r = QLabel(f"{self.settings.overlay_radius} px")
+        self.sld_r.valueChanged.connect(self.on_overlay_radius_changed)
+        r_box = QHBoxLayout()
+        r_box.addWidget(self.sld_r)
+        r_box.addWidget(self.lbl_r)
+        g_layout.addLayout(r_box)
+
+        g_layout.addWidget(QLabel("Przezroczystość (Alpha):"))
+        self.sld_a = QSlider(Qt.Horizontal)
+        self.sld_a.setRange(30, 255)
+        self.sld_a.setValue(self.settings.overlay_alpha)
+        self.lbl_a = QLabel(f"{self.settings.overlay_alpha} / 255")
+        self.sld_a.valueChanged.connect(self.on_overlay_alpha_changed)
+        a_box = QHBoxLayout()
+        a_box.addWidget(self.sld_a)
+        a_box.addWidget(self.lbl_a)
+        g_layout.addLayout(a_box)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    def create_productivity_subtab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        grp = QGroupBox("Inteligentna Prywatność & Skok Kursora")
+        g_layout = QVBoxLayout(grp)
+
+        chk_warp = QCheckBox("Skok kursora myszy wzrokiem (Mouse Gaze Warp)")
+        chk_warp.setChecked(False)
+        g_layout.addWidget(chk_warp)
+
+        chk_blur = QCheckBox(
+            "SmartBlur - Automatyczne przyciemnianie ekranu po odwróceniu wzroku"
+        )
+        chk_blur.setChecked(True)
+        g_layout.addWidget(chk_blur)
+
+        layout.addWidget(grp)
+        layout.addStretch()
+        return w
+
+    # ---------------- Persistence & Sync Helpers ----------------
+
+    def _save_settings(self) -> None:
+        if not self._persist_allowed:
+            return
+        try:
+            self.settings_store.save(self.settings)
+        except OSError:
+            pass
+
+    def _push_worker_settings(self, sync_recenter: bool = False) -> None:
+        self.camera_worker.update_settings(
+            self.settings, sync_recenter=sync_recenter
+        )
+        self._save_settings()
+
+    def _sync_calibration_badges(self) -> None:
+        prof = self.settings.calibration
+        if prof.calibrated:
+            quality_text, quality_color = calibration_quality_label(prof)
+            self.badge_calib.setText(
+                f"● SKALIBROWANO (RMSE {prof.rmse_deg:.2f}°)"
+            )
+            self.badge_calib.setStyleSheet(
+                f"background-color: #064e3b; color: {quality_color}; "
+                "padding: 4px 10px; border-radius: 4px; font-weight: bold; font-size: 11px;"
+            )
+            self.lbl_calib_state.setText(
+                f"<b>Stan:</b> <span style='color: {quality_color};'>"
+                f"Skalibrowano ({quality_text}, RMSE: {prof.rmse_deg:.2f}°)</span><br>"
+                f"<span style='color: #a1a1aa; font-size: 12px;'>"
+                f"Aktywny profil z {prof.point_count} punktów kalibracyjnych "
+                f"(błąd ekranu: {prof.rmse_norm * 100.0:.1f}%).</span>"
+            )
+            self.btn_start_calib.setText("Wykonaj Ponowną Kalibrację")
+        else:
+            self.badge_calib.setText("● NIESKALIBROWANO")
+            self.badge_calib.setStyleSheet(
+                "background-color: #451a03; color: #f59e0b; padding: 4px 10px; "
+                "border-radius: 4px; font-weight: bold; font-size: 11px;"
+            )
+            self.lbl_calib_state.setText(
+                "<b>Stan:</b> Nieskalibrowano<br>"
+                "<span style='color: #a1a1aa; font-size: 12px;'>"
+                "Dopasuj kamerę i przeprowadź pełnoekranowy 5-punktowy test wzroku, "
+                "aby uzyskać pełną precyzję.</span>"
+            )
+            self.btn_start_calib.setText("Rozpocznij Kalibrację Pełnoekranową")
+
+    def _refresh_udp_labels(self) -> None:
+        endpoint = f"{self.broadcaster.host}:{self.broadcaster.port}"
+        if self.broadcaster.enabled:
+            self.lbl_udp_status.setText(
+                f"Protokół UDP {endpoint}: Aktywny ({self.broadcaster.packet_count} pakietów)"
+            )
+            self.lbl_udp_status.setStyleSheet(
+                "color: #22c55e; font-size: 12px; font-weight: bold;"
+            )
+        else:
+            self.lbl_udp_status.setText(f"Protokół UDP {endpoint}: Wyłączony")
+            self.lbl_udp_status.setStyleSheet(
+                "color: #a1a1aa; font-size: 12px; font-weight: bold;"
+            )
+
+    # ---------------- Interaction Slots ----------------
+
+    def setup_hotkeys(self) -> None:
+        QShortcut(QKeySequence("F12"), self, self.recenter_tracking)
+        QShortcut(QKeySequence("F11"), self, self.toggle_pause)
+        QShortcut(QKeySequence("F10"), self, self.toggle_overlay)
+
+    def request_camera_refresh(self) -> None:
+        self.cb_cameras.blockSignals(True)
+        self.cb_cameras.clear()
+        self.cb_cameras.addItem("Wyszukiwanie kamer...", -1)
+        self.cb_cameras.blockSignals(False)
+        self.camera_worker.request_enumerate_cameras()
+
+    @Slot(list)
+    def on_cameras_enumerated(self, cameras: list) -> None:
+        self.cb_cameras.blockSignals(True)
+        self.cb_cameras.clear()
+
+        if cameras:
+            selected_row = 0
+            for row, (idx, label) in enumerate(cameras):
+                self.cb_cameras.addItem(label, idx)
+                if idx == self.settings.camera_index:
+                    selected_row = row
+            self.cb_cameras.setCurrentIndex(selected_row)
+            if not self.force_sim_mode:
+                self.chk_test_mode.blockSignals(True)
+                self.chk_test_mode.setChecked(False)
+                self.chk_test_mode.blockSignals(False)
+        else:
+            self.cb_cameras.addItem(
+                "Brak kamer fizycznych (Uruchom tryb testowy)", -1
+            )
+
+        self.cb_cameras.blockSignals(False)
+
+    def on_camera_selected(self, index: int) -> None:
+        cam_idx = self.cb_cameras.currentData()
+        if isinstance(cam_idx, int) and cam_idx >= 0:
+            self.settings.camera_index = cam_idx
+            if self.chk_test_mode.isChecked():
+                self.chk_test_mode.blockSignals(True)
+                self.chk_test_mode.setChecked(False)
+                self.chk_test_mode.blockSignals(False)
+                self.camera_worker.set_sim_mode(False)
+            self.camera_worker.request_camera_switch(cam_idx)
+            self._save_settings()
+
+    def on_fps_changed(self, index: int) -> None:
+        fps_data = self.cb_fps.currentData()
+        fps = int(fps_data) if fps_data is not None else 30
+        self.settings.fps = fps
+        self.badge_fps.setText(f"FPS: {fps}")
+        self._push_worker_settings()
+
+    def on_camera_position_changed(self, index: int) -> None:
+        pos = self.cb_cam_pos.currentData()
+        if isinstance(pos, str):
+            self.settings.camera_position = pos
+            self._push_worker_settings()
+
+    def on_tilt_changed(self, value: int) -> None:
+        self.lbl_tilt_val.setText(f"{value}°")
+        self.settings.camera_tilt_deg = float(value)
+        self._push_worker_settings()
+
+    def on_mirror_toggled(self, checked: bool) -> None:
+        self.settings.mirror = bool(checked)
+        self._push_worker_settings()
+
+    def on_test_mode_toggled(self, checked: bool) -> None:
+        self.camera_worker.set_sim_mode(bool(checked))
+
+    def on_head_sensitivity_changed(self, value: int) -> None:
+        sens = float(value) / 100.0
+        self.lbl_h_sens.setText(f"{sens:.2f}x")
+        self.settings.head_sensitivity = sens
+        self._push_worker_settings()
+
+    def on_eye_sensitivity_changed(self, value: int) -> None:
+        sens = float(value) / 100.0
+        self.lbl_e_sens.setText(f"{sens:.2f}x")
+        self.settings.eye_sensitivity = sens
+        self._push_worker_settings()
+
+    def on_deadzone_changed(self, value: int) -> None:
+        dz = float(value) / 10.0
+        self.lbl_dz.setText(f"{dz:.1f}°")
+        self.settings.deadzone_rot = dz
+        self._push_worker_settings()
+
+    def on_smoothing_changed(self, value: int) -> None:
+        smooth = float(value) / 100.0
+        self.lbl_smooth.setText(f"{value}%")
+        self.settings.smoothing = smooth
+        self._push_worker_settings()
+
+    def on_udp_enabled_toggled(self, checked: bool) -> None:
+        self.settings.udp_enabled = bool(checked)
+        self.broadcaster.enabled = bool(checked)
+        self._refresh_udp_labels()
+        self._save_settings()
+
+    def on_udp_endpoint_changed(self, *_args) -> None:
+        host = self.edit_udp_host.text().strip() or self.mechanics.opentrack_default_host
+        port = int(self.spin_udp_port.value())
+        try:
+            self.broadcaster.update_endpoint(host, port)
+        except ValueError:
+            self.edit_udp_host.setText(self.broadcaster.host)
+            self.spin_udp_port.setValue(self.broadcaster.port)
+            return
+
+        self.settings.udp_host = self.broadcaster.host
+        self.settings.udp_port = self.broadcaster.port
+        self._refresh_udp_labels()
+        self._save_settings()
+
+    def on_lost_face_mode_changed(self, index: int) -> None:
+        mode = self.cb_lost_face_mode.currentData()
+        if isinstance(mode, str):
+            self.settings.lost_face_mode = mode
+            self._save_settings()
+
+    def on_overlay_screen_changed(self, index: int) -> None:
+        scr_data = self.cb_overlay_screen.currentData()
+        scr_idx = int(scr_data) if scr_data is not None else 0
+        applied_idx = self.gaze_overlay.set_screen_index(scr_idx)
+        self.settings.overlay_screen_index = applied_idx
+        self._save_settings()
+
+    def on_overlay_radius_changed(self, value: int) -> None:
+        self.lbl_r.setText(f"{value} px")
+        self.settings.overlay_radius = int(value)
+        self.gaze_overlay.set_appearance(radius=int(value))
+        self._save_settings()
+
+    def on_overlay_alpha_changed(self, value: int) -> None:
+        self.lbl_a.setText(f"{value} / 255")
+        self.settings.overlay_alpha = int(value)
+        self.gaze_overlay.set_appearance(alpha=int(value))
+        self._save_settings()
+
+    def recenter_tracking(self) -> None:
+        """Request zero-drift recentering strictly on raw_pose inside CameraWorker."""
+        self.camera_worker.request_recenter()
+
+    @Slot(dict)
+    def on_recenter_applied(self, offsets: dict) -> None:
+        self.settings.calibration.recenter_offsets = dict(offsets)
+        self._save_settings()
+
+    def toggle_pause(self) -> None:
+        self.is_tracking_paused = not self.is_tracking_paused
+        self.btn_pause.setText(
+            "Wznów (F11)" if self.is_tracking_paused else "Pauza (F11)"
+        )
+        self.btn_pause.setStyleSheet(
+            "background-color: #f59e0b;" if self.is_tracking_paused else ""
+        )
+
+    def set_overlay_enabled(self, enabled: bool) -> None:
+        """Synchronize overlay window visibility, settings, and checkbox state."""
+        state = bool(enabled)
+        self.settings.overlay_enabled = state
+        if self.chk_ov_show.isChecked() != state:
+            self.chk_ov_show.blockSignals(True)
+            self.chk_ov_show.setChecked(state)
+            self.chk_ov_show.blockSignals(False)
+        self.gaze_overlay.set_overlay_visible(
+            state and (self.screenshot_path is None)
+        )
+        self._save_settings()
+
+    def toggle_overlay(self) -> None:
+        """Hotkey (F10) handler toggling overlay visibility in sync with chk_ov_show."""
+        self.set_overlay_enabled(not self.settings.overlay_enabled)
+
+    def open_calibration_wizard(self) -> None:
+        was_overlay_visible = self.gaze_overlay.visible_enabled
+        if was_overlay_visible:
+            self.gaze_overlay.set_overlay_visible(False)
+
+        dlg = CalibrationWizard(
+            parent=self,
+            camera_worker=self.camera_worker,
+            screen_index=self.settings.overlay_screen_index,
+            recenter_offsets=self.camera_worker.get_recenter_offsets(),
+        )
+        dlg.calibration_completed.connect(self.on_calibration_done)
+        dlg.exec()
+
+        if was_overlay_visible and self.settings.overlay_enabled and self.screenshot_path is None:
+            self.gaze_overlay.set_overlay_visible(True)
+
+    @Slot(object)
+    def on_calibration_done(self, profile: CalibrationProfile) -> None:
+        self.settings.calibration = profile
+        self.gaze_overlay.set_calibration_profile(profile)
+        self._sync_calibration_badges()
+        self._save_settings()
+
+    @Slot(QImage, object, object)
+    def on_frame_received(
+        self,
+        q_img: QImage,
+        raw_pose: Pose6DoF,
+        filtered_pose: Pose6DoF,
+    ) -> None:
+        if self.is_tracking_paused:
+            return
+
+        self.current_raw_pose = raw_pose
+        self.current_pose = filtered_pose
+
+        self.video_preview.update_frame(q_img, filtered_pose)
+        self.gizmo.update_pose(
+            filtered_pose.yaw, filtered_pose.pitch, filtered_pose.roll
+        )
+
+        self.lbl_telemetry.setText(
+            f"Yaw:   {filtered_pose.yaw:+6.1f}°\n"
+            f"Pitch: {filtered_pose.pitch:+6.1f}°\n"
+            f"Roll:  {filtered_pose.roll:+6.1f}°\n"
+            f"X:     {filtered_pose.x:+6.1f} cm\n"
+            f"Y:     {filtered_pose.y:+6.1f} cm\n"
+            f"Z:     {filtered_pose.z:+6.1f} cm"
+        )
+
+        self.broadcaster.send_pose(
+            filtered_pose,
+            lost_face_mode=self.settings.lost_face_mode,
+        )
+        self.lbl_udp_counter.setText(
+            f"Wysłano pakietów UDP: {self.broadcaster.packet_count:,} | "
+            "Format: 48 bajtów Little-Endian (6 x double)"
+        )
+        self._refresh_udp_labels()
+
+        self.gaze_overlay.update_from_poses(raw_pose, filtered_pose)
+
+    @Slot(str, bool)
+    def on_camera_status(self, status_message: str, is_connected: bool) -> None:
+        self.video_preview.set_camera_status(is_connected, status_message)
+        prefix = "Połączono" if is_connected else "Status"
+        self.lbl_cam_status.setText(f"Kamera: {prefix} [{status_message}]")
+
+    def perform_screenshot_and_exit(self) -> None:
+        try:
+            if self.screenshot_path:
+                parent_dir = os.path.dirname(self.screenshot_path)
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
+                pixmap = self.grab()
+                saved = pixmap.save(self.screenshot_path, "PNG")
+                print(
+                    f"[SCREENSHOT] Saved snapshot to {self.screenshot_path} "
+                    f"(Success: {saved})"
+                )
+        except Exception as exc:
+            print(f"[SCREENSHOT ERROR] {exc}")
+        finally:
+            self.close()
+            QApplication.quit()
+
+    def closeEvent(self, event) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._screenshot_timer is not None:
+                self._screenshot_timer.stop()
+            self._save_settings()
+            self.camera_worker.stop()
+            self.broadcaster.close()
+            self.gaze_overlay.hide()
+            self.gaze_overlay.close()
+        event.accept()

@@ -1,0 +1,240 @@
+"""JSON persistence for application settings and calibration profiles."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional, Union
+
+from app.config.mechanics_loader import MechanicsConfig
+from app.core.models import CalibrationProfile
+
+VALID_LOST_FACE_MODES: tuple[str, ...] = ("hold", "center")
+VALID_CAMERA_POSITIONS: tuple[str, ...] = ("top", "bottom")
+APP_CONFIG_DIR_NAME: str = "BeamEyeTrackerClone"
+SETTINGS_FILENAME: str = "settings.json"
+
+
+def get_default_settings_path() -> Path:
+    """Return the default user settings path (``%APPDATA%\\BeamEyeTrackerClone\\settings.json`` on Windows)."""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / APP_CONFIG_DIR_NAME / SETTINGS_FILENAME
+    return Path.home() / ".config" / APP_CONFIG_DIR_NAME / SETTINGS_FILENAME
+
+
+@dataclass
+class AppSettings:
+    """User-configurable application settings persisted to JSON."""
+
+    # Camera settings
+    camera_index: int = 0
+    fps: int = 30
+    mirror: bool = True
+    camera_position: str = "top"
+    camera_tilt_deg: float = 0.0
+
+    # Tracking & response curve settings
+    head_tracking_enabled: bool = True
+    eye_tracking_enabled: bool = True
+    head_sensitivity: float = 1.0
+    eye_sensitivity: float = 1.0
+    deadzone_rot: float = 2.0
+    curve_exponent: float = 1.4
+    smoothing: float = 0.5
+
+    # Gaze overlay settings
+    overlay_enabled: bool = True
+    overlay_radius: int = 45
+    overlay_alpha: int = 180
+    overlay_color_rgb: tuple[int, int, int] = (120, 90, 230)
+    overlay_screen_index: int = 0
+
+    # OpenTrack UDP settings
+    udp_enabled: bool = True
+    udp_host: str = "127.0.0.1"
+    udp_port: int = 4242
+    lost_face_mode: str = "hold"
+
+    # Gaze calibration & recenter profile
+    calibration: CalibrationProfile = field(default_factory=CalibrationProfile)
+
+    @classmethod
+    def from_mechanics(cls, mechanics: Optional[MechanicsConfig] = None) -> AppSettings:
+        """Create default ``AppSettings`` seeded from ``MechanicsConfig``."""
+        m = mechanics if mechanics is not None else MechanicsConfig()
+        return cls(
+            deadzone_rot=m.head_rotation_deadzone,
+            curve_exponent=m.head_rotation_curve_exponent,
+            overlay_radius=m.gaze_overlay_radius_percentage,
+            overlay_alpha=m.gaze_overlay_color_alpha,
+            overlay_color_rgb=m.gaze_overlay_color_rgb,
+            udp_host=m.opentrack_default_host,
+            udp_port=m.opentrack_default_udp_port,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize settings to a JSON-compatible dictionary."""
+        return {
+            "camera_index": int(self.camera_index),
+            "fps": int(self.fps),
+            "mirror": bool(self.mirror),
+            "camera_position": str(self.camera_position),
+            "camera_tilt_deg": float(self.camera_tilt_deg),
+            "head_tracking_enabled": bool(self.head_tracking_enabled),
+            "eye_tracking_enabled": bool(self.eye_tracking_enabled),
+            "head_sensitivity": float(self.head_sensitivity),
+            "eye_sensitivity": float(self.eye_sensitivity),
+            "deadzone_rot": float(self.deadzone_rot),
+            "curve_exponent": float(self.curve_exponent),
+            "smoothing": float(self.smoothing),
+            "overlay_enabled": bool(self.overlay_enabled),
+            "overlay_radius": int(self.overlay_radius),
+            "overlay_alpha": int(self.overlay_alpha),
+            "overlay_color_rgb": [int(c) for c in self.overlay_color_rgb[:3]],
+            "overlay_screen_index": int(self.overlay_screen_index),
+            "udp_enabled": bool(self.udp_enabled),
+            "udp_host": str(self.udp_host),
+            "udp_port": int(self.udp_port),
+            "lost_face_mode": str(self.lost_face_mode),
+            "calibration": self.calibration.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Optional[dict[str, Any]],
+        mechanics: Optional[MechanicsConfig] = None,
+    ) -> AppSettings:
+        """Deserialize ``AppSettings`` from a dictionary with validation and safe defaults."""
+        defaults = cls.from_mechanics(mechanics)
+        if not isinstance(data, dict):
+            return defaults
+
+        def _int(key: str, default: int, lo: int, hi: int) -> int:
+            try:
+                return max(lo, min(hi, int(data.get(key, default))))
+            except (TypeError, ValueError):
+                return default
+
+        def _float(key: str, default: float, lo: float, hi: float) -> float:
+            try:
+                return max(lo, min(hi, float(data.get(key, default))))
+            except (TypeError, ValueError):
+                return default
+
+        def _bool(key: str, default: bool) -> bool:
+            val = data.get(key, default)
+            return bool(val) if isinstance(val, (bool, int)) else default
+
+        cam_pos = str(data.get("camera_position", defaults.camera_position)).lower()
+        if cam_pos not in VALID_CAMERA_POSITIONS:
+            cam_pos = defaults.camera_position
+
+        lost_mode = str(data.get("lost_face_mode", defaults.lost_face_mode)).lower()
+        if lost_mode not in VALID_LOST_FACE_MODES:
+            lost_mode = defaults.lost_face_mode
+
+        raw_rgb = data.get("overlay_color_rgb", defaults.overlay_color_rgb)
+        if isinstance(raw_rgb, (list, tuple)) and len(raw_rgb) >= 3:
+            try:
+                rgb = (
+                    max(0, min(255, int(raw_rgb[0]))),
+                    max(0, min(255, int(raw_rgb[1]))),
+                    max(0, min(255, int(raw_rgb[2]))),
+                )
+            except (TypeError, ValueError):
+                rgb = defaults.overlay_color_rgb
+        else:
+            rgb = defaults.overlay_color_rgb
+
+        udp_host = str(data.get("udp_host", defaults.udp_host)).strip() or defaults.udp_host
+
+        return cls(
+            camera_index=_int("camera_index", defaults.camera_index, 0, 32),
+            fps=_int("fps", defaults.fps, 5, 240),
+            mirror=_bool("mirror", defaults.mirror),
+            camera_position=cam_pos,
+            camera_tilt_deg=_float("camera_tilt_deg", defaults.camera_tilt_deg, -45.0, 45.0),
+            head_tracking_enabled=_bool("head_tracking_enabled", defaults.head_tracking_enabled),
+            eye_tracking_enabled=_bool("eye_tracking_enabled", defaults.eye_tracking_enabled),
+            head_sensitivity=_float("head_sensitivity", defaults.head_sensitivity, 0.1, 5.0),
+            eye_sensitivity=_float("eye_sensitivity", defaults.eye_sensitivity, 0.1, 5.0),
+            deadzone_rot=_float("deadzone_rot", defaults.deadzone_rot, 0.0, 30.0),
+            curve_exponent=_float("curve_exponent", defaults.curve_exponent, 0.5, 4.0),
+            smoothing=_float("smoothing", defaults.smoothing, 0.0, 1.0),
+            overlay_enabled=_bool("overlay_enabled", defaults.overlay_enabled),
+            overlay_radius=_int("overlay_radius", defaults.overlay_radius, 8, 250),
+            overlay_alpha=_int("overlay_alpha", defaults.overlay_alpha, 10, 255),
+            overlay_color_rgb=rgb,
+            overlay_screen_index=_int("overlay_screen_index", defaults.overlay_screen_index, 0, 16),
+            udp_enabled=_bool("udp_enabled", defaults.udp_enabled),
+            udp_host=udp_host,
+            udp_port=_int("udp_port", defaults.udp_port, 1, 65535),
+            lost_face_mode=lost_mode,
+            calibration=CalibrationProfile.from_dict(data.get("calibration")),
+        )
+
+
+def load_settings(
+    path: Optional[Union[str, Path]] = None,
+    mechanics: Optional[MechanicsConfig] = None,
+) -> AppSettings:
+    """Load ``AppSettings`` from JSON file, falling back to safe defaults if missing/corrupt."""
+    target = Path(path) if path is not None else get_default_settings_path()
+    if not target.is_file():
+        return AppSettings.from_mechanics(mechanics)
+
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return AppSettings.from_mechanics(mechanics)
+
+    return AppSettings.from_dict(raw, mechanics=mechanics)
+
+
+def save_settings(
+    settings: AppSettings,
+    path: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Atomically save ``AppSettings`` as formatted JSON and return the written path."""
+    target = Path(path) if path is not None else get_default_settings_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    payload = json.dumps(settings.to_dict(), indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=".settings_", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(payload)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    return target
+
+
+class SettingsStore:
+    """Convenience wrapper around ``load_settings`` / ``save_settings`` bound to a file path."""
+
+    def __init__(
+        self,
+        path: Optional[Union[str, Path]] = None,
+        mechanics: Optional[MechanicsConfig] = None,
+    ) -> None:
+        self.path: Path = Path(path) if path is not None else get_default_settings_path()
+        self.mechanics: Optional[MechanicsConfig] = mechanics
+
+    def load(self) -> AppSettings:
+        return load_settings(self.path, mechanics=self.mechanics)
+
+    def save(self, settings: AppSettings) -> Path:
+        return save_settings(settings, self.path)
