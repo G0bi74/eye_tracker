@@ -332,6 +332,151 @@ def _compute_rmse_metrics(
     return rmse_norm, rmse_deg, target_rmse_norm, target_rmse_deg
 
 
+def _fit_vor_axis_gain_robust(
+    eye_vals: np.ndarray,
+    angle_delta_deg: np.ndarray,
+    fov_deg: float,
+    sign: float,
+    max_gain: float,
+    resid_z_thresh: float = 3.5,
+) -> float:
+    """Fit ``eye_vals + sign * gain * (angle_delta / fov) ~= const`` with 1-step residual MAD IRLS.
+
+    - ``sign = +1.0`` for X (``sx = sx_eye + gain_x * dyaw / fov_x``)
+    - ``sign = -1.0`` for Y (``sy = sy_eye - gain_y * dpitch / fov_y``)
+    """
+    u = angle_delta_deg / fov_deg
+
+    def _slope(mask: np.ndarray) -> float:
+        u_m = u[mask]
+        e_m = eye_vals[mask]
+        du = u_m - float(np.mean(u_m))
+        de = e_m - float(np.mean(e_m))
+        var_u = float(np.mean(du * du))
+        cov_eu = float(np.mean(de * du))
+        raw_gain = (-sign * cov_eu) / (var_u + 1e-4)
+        return max(0.0, min(max_gain, float(raw_gain)))
+
+    all_mask = np.ones(len(u), dtype=bool)
+    gain_init = _slope(all_mask)
+
+    # 1-iteration residual MAD rejection (preserves sequential nod-then-turn head motion)
+    du_all = u - float(np.mean(u))
+    de_all = eye_vals - float(np.mean(eye_vals))
+    resid = de_all + sign * gain_init * du_all
+    med_r = float(np.median(resid))
+    abs_r = np.abs(resid - med_r)
+    mad_r = float(np.median(abs_r))
+    scale_r = max(1.4826 * mad_r, 1e-3)
+    inliers = abs_r <= (resid_z_thresh * scale_r)
+
+    if int(np.sum(inliers)) >= 5 and float(np.std(angle_delta_deg[inliers])) > 1e-3:
+        return _slope(inliers)
+    return gain_init
+
+
+def fit_vor_head_gains(
+    profile: CalibrationProfile,
+    vor_samples: Sequence[Sequence[float]],
+    target_xy: tuple[float, float] = (0.5, 0.5),
+    min_angle_std_deg: float = 1.5,
+    max_gain: float = 4.5,
+    mad_z_thresh: float = 3.5,
+) -> CalibrationProfile:
+    """Empirically calibrate independent horizontal (yaw) and vertical (pitch) VOR head gains.
+
+    Accepts 6-tuple samples ``(eye_x, eye_y, yaw, pitch, blend_x, blend_y)`` collected
+    while the user fixates a stationary point (e.g. center ``target_xy=(0.5, 0.5)``) and
+    gently nods/turns their head. Fits centered covariance slopes with 1-step residual MAD
+    outlier rejection (never rejecting valid sequential nod-then-turn head motion):
+    - ``sx = sx_eye + gain_x * (dyaw / fov_x)`` -> ``gain_x = -cov(dx_eye, u_x) / (var(u_x) + 1e-4)``
+    - ``sy = sy_eye - gain_y * (dpitch / fov_y)`` -> ``gain_y = +cov(dy_eye, u_y) / (var(u_y) + 1e-4)``
+
+    Leaves an axis's gain unchanged if head motion std on that axis is ``< min_angle_std_deg``.
+    """
+    _ = target_xy  # Mean-centered slope fit is invariant to constant offset from target_xy
+    updated = CalibrationProfile.from_dict(profile.to_dict())
+
+    if not updated.calibrated or updated.model_type != "eye_vor_linear":
+        return updated
+
+    cleaned = [
+        tuple(float(v) for v in s[:6])
+        for s in vor_samples
+        if len(s) >= 6 and all(math.isfinite(float(v)) for v in s[:6])
+    ]
+    if len(cleaned) < 5:
+        return updated
+
+    # Evaluate pure-eye baseline prediction (head compensation & offset disabled)
+    eye_only_profile = CalibrationProfile.from_dict(updated.to_dict())
+    eye_only_profile.head_comp_gain = 0.0
+    eye_only_profile.head_comp_gain_x = 0.0
+    eye_only_profile.head_comp_gain_y = 0.0
+    eye_only_profile.gaze_offset_x = 0.0
+    eye_only_profile.gaze_offset_y = 0.0
+
+    sx_eye_list: list[float] = []
+    sy_eye_list: list[float] = []
+    dyaw_list: list[float] = []
+    dpitch_list: list[float] = []
+
+    ref_yaw = float(updated.ref_yaw)
+    ref_pitch = float(updated.ref_pitch)
+    fov_x = max(10.0, float(updated.screen_fov_deg_x))
+    fov_y = max(10.0, float(updated.screen_fov_deg_y))
+
+    for ex, ey, yaw, pitch, bx, by in cleaned:
+        sx_e, sy_e = apply_gaze_calibration(
+            ex,
+            ey,
+            eye_only_profile,
+            clamp=False,
+            yaw=yaw,
+            pitch=pitch,
+            eye_x=ex,
+            eye_y=ey,
+            blend_x=bx,
+            blend_y=by,
+        )
+        sx_eye_list.append(sx_e)
+        sy_eye_list.append(sy_e)
+        dyaw_list.append(yaw - ref_yaw)
+        dpitch_list.append(pitch - ref_pitch)
+
+    sx_eye_arr = np.asarray(sx_eye_list, dtype=np.float64)
+    sy_eye_arr = np.asarray(sy_eye_list, dtype=np.float64)
+    dyaw_arr = np.asarray(dyaw_list, dtype=np.float64)
+    dpitch_arr = np.asarray(dpitch_list, dtype=np.float64)
+
+    gain_limit = max(0.0, float(max_gain))
+    min_std = max(0.1, float(min_angle_std_deg))
+    resid_thresh = max(1.0, float(mad_z_thresh))
+
+    gain_x = updated.effective_head_comp_gain_x()
+    gain_y = updated.effective_head_comp_gain_y()
+    measured_any = False
+
+    if float(np.std(dyaw_arr)) >= min_std:
+        gain_x = _fit_vor_axis_gain_robust(
+            sx_eye_arr, dyaw_arr, fov_x, sign=1.0, max_gain=gain_limit, resid_z_thresh=resid_thresh
+        )
+        measured_any = True
+
+    if float(np.std(dpitch_arr)) >= min_std:
+        gain_y = _fit_vor_axis_gain_robust(
+            sy_eye_arr, dpitch_arr, fov_y, sign=-1.0, max_gain=gain_limit, resid_z_thresh=resid_thresh
+        )
+        measured_any = True
+
+    if measured_any:
+        updated.head_comp_gain_x = float(gain_x)
+        updated.head_comp_gain_y = float(gain_y)
+        updated.vor_calibrated = True
+
+    return updated
+
+
 def fit_gaze_calibration(
     target_samples: Mapping[tuple[float, float], Sequence[Sequence[float]]],
     trim_ratio: float = 0.25,
@@ -341,6 +486,7 @@ def fit_gaze_calibration(
     ridge_alpha: Optional[float] = None,
     mad_z_thresh: float = 2.8,
     head_comp_gain: float = 0.85,
+    vor_samples: Optional[Sequence[Sequence[float]]] = None,
 ) -> CalibrationProfile:
     """Fit gaze-to-screen calibration model from per-target samples.
 
@@ -485,7 +631,7 @@ def fit_gaze_calibration(
             by_lin = float(w_y[2] / stds[2])
             cy_lin = float(w_y[0] - ay_lin * means[1] - by_lin * means[2])
 
-            return CalibrationProfile(
+            profile = CalibrationProfile(
                 ax=ax_lin,
                 bx=bx_lin,
                 cx=cx_lin,
@@ -511,6 +657,9 @@ def fit_gaze_calibration(
                 screen_fov_deg_y=safe_fov_y,
                 head_comp_gain=gain,
             )
+            if vor_samples:
+                profile = fit_vor_head_gains(profile, vor_samples)
+            return profile
 
         model_type = "poly_head" if valid_targets >= 8 else "linear_head"
         phi_raw = _build_features_4tuple(c0_arr, c1_arr, yaw_arr, pitch_arr, model_type)
@@ -700,11 +849,12 @@ def apply_gaze_calibration(
         sy = sum(w * f for w, f in zip(wy, eval_feats))
 
         if prof.model_type == "eye_vor_linear":
-            gain = float(prof.head_comp_gain)
+            gain_x = prof.effective_head_comp_gain_x()
+            gain_y = prof.effective_head_comp_gain_y()
             fov_x = max(10.0, float(prof.screen_fov_deg_x))
             fov_y = max(10.0, float(prof.screen_fov_deg_y))
-            sx += gain * (yaw_f - float(prof.ref_yaw)) / fov_x
-            sy -= gain * (pitch_f - float(prof.ref_pitch)) / fov_y
+            sx += gain_x * (yaw_f - float(prof.ref_yaw)) / fov_x
+            sy -= gain_y * (pitch_f - float(prof.ref_pitch)) / fov_y
     else:
         sx = prof.ax * gx + prof.bx * gy + prof.cx
         sy = prof.ay * gx + prof.by * gy + prof.cy

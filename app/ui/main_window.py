@@ -867,19 +867,41 @@ class BeamEyeTrackerApp(QMainWindow):
         s_box.addWidget(self.lbl_ov_smooth)
         g_layout.addLayout(s_box)
 
-        g_layout.addWidget(QLabel("Kompensacja ruchów głowy (VOR):"))
-        vor_pct = max(
-            0, min(150, int(round(self.settings.calibration.head_comp_gain * 100)))
+        g_layout.addWidget(QLabel("Kompensacja głowy VOR — Poziom (Yaw):"))
+        vor_x_pct = max(
+            0,
+            min(
+                400,
+                int(round(self.settings.calibration.effective_head_comp_gain_x() * 100)),
+            ),
         )
-        self.sld_vor_gain = QSlider(Qt.Horizontal)
-        self.sld_vor_gain.setRange(0, 150)
-        self.sld_vor_gain.setValue(vor_pct)
-        self.lbl_vor_gain = QLabel(f"{vor_pct}%")
-        self.sld_vor_gain.valueChanged.connect(self.on_vor_gain_changed)
-        v_box = QHBoxLayout()
-        v_box.addWidget(self.sld_vor_gain)
-        v_box.addWidget(self.lbl_vor_gain)
-        g_layout.addLayout(v_box)
+        self.sld_vor_gain_x = QSlider(Qt.Horizontal)
+        self.sld_vor_gain_x.setRange(0, 400)
+        self.sld_vor_gain_x.setValue(vor_x_pct)
+        self.lbl_vor_gain_x = QLabel(f"{vor_x_pct}%")
+        self.sld_vor_gain_x.valueChanged.connect(self.on_vor_gain_x_changed)
+        vx_box = QHBoxLayout()
+        vx_box.addWidget(self.sld_vor_gain_x)
+        vx_box.addWidget(self.lbl_vor_gain_x)
+        g_layout.addLayout(vx_box)
+
+        g_layout.addWidget(QLabel("Kompensacja głowy VOR — Pion (Pitch):"))
+        vor_y_pct = max(
+            0,
+            min(
+                400,
+                int(round(self.settings.calibration.effective_head_comp_gain_y() * 100)),
+            ),
+        )
+        self.sld_vor_gain_y = QSlider(Qt.Horizontal)
+        self.sld_vor_gain_y.setRange(0, 400)
+        self.sld_vor_gain_y.setValue(vor_y_pct)
+        self.lbl_vor_gain_y = QLabel(f"{vor_y_pct}%")
+        self.sld_vor_gain_y.valueChanged.connect(self.on_vor_gain_y_changed)
+        vy_box = QHBoxLayout()
+        vy_box.addWidget(self.sld_vor_gain_y)
+        vy_box.addWidget(self.lbl_vor_gain_y)
+        g_layout.addLayout(vy_box)
 
         gaze_hint = QLabel(
             "Patrz w środek monitora i kliknij, aby skorygować przesunięcie:"
@@ -1230,12 +1252,34 @@ class BeamEyeTrackerApp(QMainWindow):
         self.gaze_overlay.set_appearance(alpha=int(value))
         self._save_settings()
 
-    def on_vor_gain_changed(self, value: int) -> None:
-        clamped = max(0, min(150, int(value)))
-        self.lbl_vor_gain.setText(f"{clamped}%")
-        self.settings.calibration.head_comp_gain = float(clamped) / 100.0
+    def on_vor_gain_x_changed(self, value: int) -> None:
+        clamped = max(0, min(400, int(value)))
+        self.lbl_vor_gain_x.setText(f"{clamped}%")
+        self.settings.calibration.head_comp_gain_x = float(clamped) / 100.0
         self.gaze_overlay.set_calibration_profile(self.settings.calibration)
         self._save_settings()
+
+    def on_vor_gain_y_changed(self, value: int) -> None:
+        clamped = max(0, min(400, int(value)))
+        self.lbl_vor_gain_y.setText(f"{clamped}%")
+        self.settings.calibration.head_comp_gain_y = float(clamped) / 100.0
+        self.gaze_overlay.set_calibration_profile(self.settings.calibration)
+        self._save_settings()
+
+    def _sync_vor_sliders(self) -> None:
+        prof = self.settings.calibration
+        vor_x_pct = max(0, min(400, int(round(prof.effective_head_comp_gain_x() * 100))))
+        vor_y_pct = max(0, min(400, int(round(prof.effective_head_comp_gain_y() * 100))))
+        if self.sld_vor_gain_x.value() != vor_x_pct:
+            self.sld_vor_gain_x.blockSignals(True)
+            self.sld_vor_gain_x.setValue(vor_x_pct)
+            self.sld_vor_gain_x.blockSignals(False)
+        self.lbl_vor_gain_x.setText(f"{vor_x_pct}%")
+        if self.sld_vor_gain_y.value() != vor_y_pct:
+            self.sld_vor_gain_y.blockSignals(True)
+            self.sld_vor_gain_y.setValue(vor_y_pct)
+            self.sld_vor_gain_y.blockSignals(False)
+        self.lbl_vor_gain_y.setText(f"{vor_y_pct}%")
 
     def recenter_tracking(self) -> None:
         """Request zero-drift recentering strictly on raw_pose inside CameraWorker."""
@@ -1335,12 +1379,7 @@ class BeamEyeTrackerApp(QMainWindow):
     @Slot(object)
     def on_calibration_done(self, profile: CalibrationProfile) -> None:
         self.settings.calibration = profile
-        vor_pct = max(0, min(150, int(round(profile.head_comp_gain * 100))))
-        if self.sld_vor_gain.value() != vor_pct:
-            self.sld_vor_gain.blockSignals(True)
-            self.sld_vor_gain.setValue(vor_pct)
-            self.sld_vor_gain.blockSignals(False)
-        self.lbl_vor_gain.setText(f"{vor_pct}%")
+        self._sync_vor_sliders()
         self.gaze_overlay.set_calibration_profile(profile)
         self._sync_calibration_badges()
         self._refresh_gaze_offset_label()

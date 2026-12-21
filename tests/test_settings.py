@@ -312,6 +312,44 @@ class TestSettingsStore(unittest.TestCase):
             self.assertAlmostEqual(loaded.calibration.screen_fov_deg_y, 31.0, places=9)
             self.assertAlmostEqual(loaded.calibration.head_comp_gain, 0.95, places=9)
 
+    def test_etap29_vor_per_axis_gains_and_legacy_json_compat(self) -> None:
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap29_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            cal = CalibrationProfile(
+                calibrated=True,
+                model_type="eye_vor_linear",
+                calibration_mode="9pt",
+                head_comp_gain=0.85,
+                head_comp_gain_x=0.92,
+                head_comp_gain_y=2.65,
+                vor_calibrated=True,
+            )
+            store.save(AppSettings(calibration=cal))
+            loaded = store.load()
+
+            self.assertTrue(loaded.calibration.vor_calibrated)
+            self.assertAlmostEqual(loaded.calibration.head_comp_gain_x, 0.92, places=9)
+            self.assertAlmostEqual(loaded.calibration.head_comp_gain_y, 2.65, places=9)
+            self.assertAlmostEqual(loaded.calibration.effective_head_comp_gain_x(), 0.92, places=9)
+            self.assertAlmostEqual(loaded.calibration.effective_head_comp_gain_y(), 2.65, places=9)
+
+            # Legacy JSON without head_comp_gain_x / head_comp_gain_y / vor_calibrated falls back to head_comp_gain
+            legacy = CalibrationProfile.from_dict(
+                {
+                    "calibrated": True,
+                    "model_type": "eye_vor_linear",
+                    "head_comp_gain": 1.15,
+                }
+            )
+            self.assertFalse(legacy.vor_calibrated)
+            self.assertIsNone(legacy.head_comp_gain_x)
+            self.assertIsNone(legacy.head_comp_gain_y)
+            self.assertAlmostEqual(legacy.effective_head_comp_gain_x(), 1.15, places=9)
+            self.assertAlmostEqual(legacy.effective_head_comp_gain_y(), 1.15, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

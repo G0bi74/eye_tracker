@@ -230,12 +230,25 @@ class CalibrationProfile:
     gaze_offset_x: float = 0.0
     gaze_offset_y: float = 0.0
 
-    # Etap 2.8: physical VOR head-motion compensation parameters
+    # Etap 2.8 & 2.9: physical VOR head-motion compensation parameters
     ref_yaw: float = 0.0
     ref_pitch: float = 0.0
     screen_fov_deg_x: float = 50.0
     screen_fov_deg_y: float = 30.0
     head_comp_gain: float = 0.85
+    head_comp_gain_x: Optional[float] = None
+    head_comp_gain_y: Optional[float] = None
+    vor_calibrated: bool = False
+
+    def effective_head_comp_gain_x(self) -> float:
+        """Return active horizontal (yaw) VOR gain, falling back to ``head_comp_gain``."""
+        val = self.head_comp_gain_x if self.head_comp_gain_x is not None else self.head_comp_gain
+        return max(0.0, min(4.5, float(val)))
+
+    def effective_head_comp_gain_y(self) -> float:
+        """Return active vertical (pitch) VOR gain, falling back to ``head_comp_gain``."""
+        val = self.head_comp_gain_y if self.head_comp_gain_y is not None else self.head_comp_gain
+        return max(0.0, min(4.5, float(val)))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize calibration profile to a JSON-compatible dictionary."""
@@ -285,6 +298,13 @@ class CalibrationProfile:
             "screen_fov_deg_x": float(self.screen_fov_deg_x),
             "screen_fov_deg_y": float(self.screen_fov_deg_y),
             "head_comp_gain": float(self.head_comp_gain),
+            "head_comp_gain_x": (
+                float(self.head_comp_gain_x) if self.head_comp_gain_x is not None else None
+            ),
+            "head_comp_gain_y": (
+                float(self.head_comp_gain_y) if self.head_comp_gain_y is not None else None
+            ),
+            "vor_calibrated": bool(self.vor_calibrated),
         }
 
     @classmethod
@@ -339,6 +359,17 @@ class CalibrationProfile:
         means = _float_list("feature_means")
         stds = _float_list("feature_stds")
 
+        def _opt_gain(key: str) -> Optional[float]:
+            raw = data.get(key)
+            if raw is None:
+                return None
+            try:
+                return max(0.0, min(4.5, float(raw)))
+            except (TypeError, ValueError):
+                return None
+
+        base_gain = max(0.0, min(4.5, _float("head_comp_gain", defaults.head_comp_gain)))
+
         return cls(
             ax=_float("ax", defaults.ax),
             bx=_float("bx", defaults.bx),
@@ -365,5 +396,8 @@ class CalibrationProfile:
             ref_pitch=_float("ref_pitch", defaults.ref_pitch),
             screen_fov_deg_x=max(10.0, _float("screen_fov_deg_x", defaults.screen_fov_deg_x)),
             screen_fov_deg_y=max(10.0, _float("screen_fov_deg_y", defaults.screen_fov_deg_y)),
-            head_comp_gain=max(0.0, min(2.0, _float("head_comp_gain", defaults.head_comp_gain))),
+            head_comp_gain=base_gain,
+            head_comp_gain_x=_opt_gain("head_comp_gain_x"),
+            head_comp_gain_y=_opt_gain("head_comp_gain_y"),
+            vor_calibrated=bool(data.get("vor_calibrated", defaults.vor_calibrated)),
         )

@@ -122,7 +122,7 @@ class GazeDotCanvas(QWidget):
         self.tx: float = 0.5
         self.ty: float = 0.5
         self.label: str = ""
-        self.phase: str = "settle"  # "settle" | "capture"
+        self.phase: str = "settle"  # "settle" | "capture" | "vor_settle" | "vor_capture"
         self.progress: float = 0.0
         self._phase_started_at: float = 0.0
         self._duration_sec: float = 0.55
@@ -141,7 +141,11 @@ class GazeDotCanvas(QWidget):
         self.set_phase(phase=phase, duration_ms=duration_ms)
 
     def set_phase(self, phase: str, duration_ms: int) -> None:
-        self.phase = "capture" if phase == "capture" else "settle"
+        self.phase = (
+            phase
+            if phase in ("settle", "capture", "vor_settle", "vor_capture")
+            else "settle"
+        )
         self.progress = 0.0
         self._duration_sec = max(0.05, float(duration_ms) / 1000.0)
         self._phase_started_at = time.monotonic()
@@ -179,6 +183,45 @@ class GazeDotCanvas(QWidget):
 
             prompt = f"{self.label} — Skup wzrok na punkcie..."
             prompt_color = QColor(251, 191, 36)
+        elif self.phase == "vor_settle":
+            # VOR Phase 1: Focus on center before head nod/turn capture
+            painter.setPen(QPen(QColor(20, 184, 166, 240), 3))
+            painter.setBrush(QColor(20, 184, 166, 55))
+            painter.drawEllipse(QPoint(cx, cy), r_outer, r_outer)
+
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(204, 251, 241))
+            painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
+
+            prompt = "Kompensacja głowy (VOR) — spójrz na środek..."
+            prompt_color = QColor(45, 212, 191)
+        elif self.phase == "vor_capture":
+            # VOR Phase 2: Fixate on center while gently nodding/turning head
+            painter.setPen(QPen(QColor(20, 184, 166, 240), 3))
+            painter.setBrush(QColor(20, 184, 166, 65))
+            painter.drawEllipse(QPoint(cx, cy), r_outer, r_outer)
+
+            span_angle = int(round(self.progress * 360 * 16))
+            painter.setPen(QPen(QColor(45, 212, 191), 5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawArc(
+                cx - r_outer - 8,
+                cy - r_outer - 8,
+                (r_outer + 8) * 2,
+                (r_outer + 8) * 2,
+                90 * 16,
+                -span_angle,
+            )
+
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
+
+            prompt = (
+                "Patrz CAŁY CZAS w kropkę i lekko pokiwaj głową "
+                "(góra–dół, lewo–prawo)..."
+            )
+            prompt_color = QColor(204, 251, 241)
         else:
             # Phase 2: Fixation capture — violet target ring + smooth green progress arc
             painter.setPen(QPen(QColor(120, 90, 230, 240), 3))
@@ -226,6 +269,8 @@ class CalibrationWizard(QDialog):
 
     SETTLE_DURATION_MS: int = 550
     CAPTURE_DURATION_MS: int = 1350
+    VOR_SETTLE_MS: int = 700
+    VOR_CAPTURE_MS: int = 4000
 
     def __init__(
         self,
@@ -240,6 +285,8 @@ class CalibrationWizard(QDialog):
         self.num_points: int = 5 if int(num_points) <= 5 else 9
         self.settle_duration_ms: int = self.SETTLE_DURATION_MS
         self.capture_duration_ms: int = self.CAPTURE_DURATION_MS
+        self.vor_settle_ms: int = self.VOR_SETTLE_MS
+        self.vor_capture_ms: int = self.VOR_CAPTURE_MS
         self.tracker_label: str = str(tracker_label).strip()
 
         self.setWindowTitle("Kreator Kalibracji - Beam Eye Tracker")
@@ -311,6 +358,8 @@ class CalibrationWizard(QDialog):
         )
         # Per-target raw sample buckets (6-tuples for MediaPipe, 4-tuples for Haar/sim)
         self.target_samples: dict[tuple[float, float], list[tuple[float, ...]]] = {}
+        # Center-fixation head-nod/turn samples for empirical VOR auto-calibration
+        self.vor_samples: list[tuple[float, ...]] = []
 
         self.init_ui()
 
@@ -536,14 +585,29 @@ class CalibrationWizard(QDialog):
                 self.align_status.setStyleSheet("font-size: 16px; color: #f59e0b;")
 
         elif self.current_step == 1:
-            # Never collect samples during the initial saccade settle phase
-            if self.point_phase != "capture":
+            # Never collect samples during settle phases
+            if self.point_phase not in ("capture", "vor_capture"):
                 return
             if not raw_pose.face_detected:
                 return
             if raw_pose.is_blinking:
                 self.skipped_blink_frames += 1
                 return
+
+            if self.point_phase == "vor_capture":
+                if self._use_6tuple_features:
+                    self.vor_samples.append(
+                        (
+                            float(raw_pose.eye_gaze_x),
+                            float(raw_pose.eye_gaze_y),
+                            float(raw_pose.yaw),
+                            float(raw_pose.pitch),
+                            float(raw_pose.blend_gaze_x),
+                            float(raw_pose.blend_gaze_y),
+                        )
+                    )
+                return
+
             if 0 <= self.current_point_idx < len(self.calibration_points):
                 tx, ty, _ = self.calibration_points[self.current_point_idx]
                 key = (tx, ty)
@@ -611,6 +675,7 @@ class CalibrationWizard(QDialog):
         self.target_samples = {
             (pt[0], pt[1]): [] for pt in self.calibration_points
         }
+        self.vor_samples = []
         self.advance_gaze_point()
 
     def on_action_clicked(self) -> None:
@@ -628,7 +693,10 @@ class CalibrationWizard(QDialog):
             return
 
         if self.current_point_idx >= len(self.calibration_points):
-            self._finish_calibration()
+            if self._use_6tuple_features:
+                self._start_vor_phase()
+            else:
+                self._finish_calibration()
             return
 
         # Phase 1: Gaze settling (amber ring, no samples collected)
@@ -642,6 +710,20 @@ class CalibrationWizard(QDialog):
             phase="settle",
         )
         self.point_timer.start(self.settle_duration_ms)
+
+    def _start_vor_phase(self) -> None:
+        """Start 0.7s settle + 4.0s center-dot head nod/turn VOR auto-calibration."""
+        if self._cleaned_up:
+            return
+        self.point_phase = "vor_settle"
+        self.page_gaze.set_target(
+            0.50,
+            0.50,
+            "Kompensacja głowy (VOR)",
+            duration_ms=self.vor_settle_ms,
+            phase="vor_settle",
+        )
+        self.point_timer.start(self.vor_settle_ms)
 
     def on_phase_timer_finished(self) -> None:
         if self._cleaned_up or self.current_step != 1:
@@ -657,8 +739,21 @@ class CalibrationWizard(QDialog):
             self.point_timer.start(self.capture_duration_ms)
             return
 
-        self.current_point_idx += 1
-        self.advance_gaze_point()
+        if self.point_phase == "capture":
+            self.current_point_idx += 1
+            self.advance_gaze_point()
+            return
+
+        if self.point_phase == "vor_settle":
+            self.point_phase = "vor_capture"
+            self.page_gaze.set_phase(
+                phase="vor_capture",
+                duration_ms=self.vor_capture_ms,
+            )
+            self.point_timer.start(self.vor_capture_ms)
+            return
+
+        self._finish_calibration()
 
     def _finish_calibration(self) -> None:
         self.point_timer.stop()
@@ -670,6 +765,7 @@ class CalibrationWizard(QDialog):
         self.fitted_profile = fit_gaze_calibration(
             self.target_samples,
             recenter_offsets=dict(self._initial_recenter_offsets),
+            vor_samples=self.vor_samples if self.vor_samples else None,
         )
         total_samples = sum(len(v) for v in self.target_samples.values())
         quality_text, quality_color = calibration_quality_label(self.fitted_profile)
@@ -701,6 +797,14 @@ class CalibrationWizard(QDialog):
             )
         )
 
+        vor_x_pct = self.fitted_profile.effective_head_comp_gain_x() * 100.0
+        vor_y_pct = self.fitted_profile.effective_head_comp_gain_y() * 100.0
+        vor_status = (
+            f"zmierzono automatycznie, próbek VOR: {len(self.vor_samples)}"
+            if self.fitted_profile.vor_calibrated
+            else "domyślne (zbyt mały ruch głowy lub tryb bez VOR)"
+        )
+
         if self.fitted_profile.calibrated:
             self.step_label.setText("Krok 3 z 3: Kalibracja zakończona")
             self.res_icon.setText("✓")
@@ -714,6 +818,8 @@ class CalibrationWizard(QDialog):
                 f"Błąd ekranu (RMSE): <b>{target_err_norm * 100.0:.1f}% (~{target_err_deg:.2f}°)</b><br>"
                 f"Rozrzut próbek (RMSE): <b>{self.fitted_profile.rmse_norm * 100.0:.1f}% "
                 f"(~{self.fitted_profile.rmse_deg:.2f}°)</b><br>"
+                f"VOR Poziom: <b>{vor_x_pct:.0f}%</b> | VOR Pion: <b>{vor_y_pct:.0f}%</b> "
+                f"({vor_status})<br>"
                 f"Tryb: <b>{mode_str}</b> | Model: <b>{model_str}</b><br>"
                 f"Aktywny silnik: <b>{engine_str}</b> | "
                 f"Punkty: <b>{self.fitted_profile.point_count} / {len(self.calibration_points)}</b> "

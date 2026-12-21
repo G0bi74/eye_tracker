@@ -12,6 +12,7 @@ from app.core.calibration_math import (
     apply_recenter_offsets,
     compute_recenter_offsets,
     fit_gaze_calibration,
+    fit_vor_head_gains,
     get_calibration_targets,
     reject_outliers_mad,
     trim_saccade_samples,
@@ -661,6 +662,118 @@ class TestCalibrationMath(unittest.TestCase):
         )
         self.assertAlmostEqual(sx1, sx0, places=9)
         self.assertAlmostEqual(sy1, sy0, places=9)
+
+    def test_fit_vor_head_gains_cancels_strong_bottom_cam_pitch_coupling(self) -> None:
+        """Bottom-mounted camera with narrow by/ey (~3x pitch sensitivity): VOR auto-cal measures gain_y ~2.6."""
+        targets = get_calibration_targets(9)
+        fov_x, fov_y = 50.0, 30.0
+        cal_yaw, cal_pitch = -5.0, -8.0
+        rng = np.random.default_rng(2909)
+
+        # Calibration with narrow vertical eye/blend range (std(by) ~ 0.08, matching real bottom-cam session)
+        dataset: dict[tuple[float, float], list[tuple[float, float, float, float, float, float]]] = {}
+        for sx, sy in targets:
+            ex_base = (sx - 0.50) * 45.0
+            bx_base = ex_base / 35.0
+            ey_base = -3.0 + (sy - 0.50) * 11.5
+            by_base = -0.10 + (sy - 0.50) * 0.24
+            samples: list[tuple[float, float, float, float, float, float]] = []
+            for _ in range(26):
+                yaw = cal_yaw + float(rng.normal(0.0, 0.25))
+                pitch = cal_pitch + float(rng.normal(0.0, 0.25))
+                ex = ex_base + float(rng.normal(0.0, 0.30))
+                ey = ey_base + float(rng.normal(0.0, 0.15))
+                bx = max(-1.0, min(1.0, bx_base + float(rng.normal(0.0, 0.01))))
+                by = max(-1.0, min(1.0, by_base + float(rng.normal(0.0, 0.008))))
+                samples.append((ex, ey, yaw, pitch, bx, by))
+            dataset[(sx, sy)] = samples
+
+        # Synthetic 4-second VOR nod+turn step while user fixates center (0.50, 0.50):
+        # - Vertical: nodding pitch +-8 deg shifts eye signals by ~2.6x nominal (30.0 / 11.5 ~= 2.61)
+        # - Horizontal: turning yaw +-10 deg shifts eye signals by ~0.9x nominal
+        vor_samples: list[tuple[float, float, float, float, float, float]] = []
+        for k in range(80):
+            phase = 2.0 * math.pi * (k / 40.0)
+            dyaw = 10.0 * math.sin(phase) if k >= 40 else float(rng.normal(0.0, 0.3))
+            dpitch = 8.0 * math.sin(phase) if k < 40 else float(rng.normal(0.0, 0.3))
+            yaw = cal_yaw + dyaw
+            pitch = cal_pitch + dpitch
+            ex = -0.90 * (45.0 / fov_x) * dyaw + float(rng.normal(0.0, 0.25))
+            bx = max(-1.0, min(1.0, ex / 35.0 + float(rng.normal(0.0, 0.008))))
+            ey = -3.0 + dpitch + float(rng.normal(0.0, 0.12))
+            by = max(-1.0, min(1.0, -0.10 + 0.24 * (dpitch / 11.5) + float(rng.normal(0.0, 0.006))))
+            vor_samples.append((ex, ey, yaw, pitch, bx, by))
+
+        profile = fit_gaze_calibration(
+            dataset,
+            trim_ratio=0.20,
+            screen_fov_deg_x=fov_x,
+            screen_fov_deg_y=fov_y,
+            vor_samples=vor_samples,
+        )
+
+        self.assertTrue(profile.calibrated)
+        self.assertEqual(profile.model_type, "eye_vor_linear")
+        self.assertTrue(profile.vor_calibrated)
+        self.assertIsNotNone(profile.head_comp_gain_x)
+        self.assertIsNotNone(profile.head_comp_gain_y)
+        self.assertGreater(profile.head_comp_gain_y, 1.8)
+        self.assertGreaterEqual(profile.head_comp_gain_y, 2.2)
+        self.assertLessEqual(profile.head_comp_gain_y, 3.0)
+        self.assertGreaterEqual(profile.head_comp_gain_x, 0.6)
+        self.assertLessEqual(profile.head_comp_gain_x, 1.3)
+
+        # Live head nods dpitch = -7 deg and +7 deg while fixating center stay pinned in [0.43, 0.57]
+        for dpitch in (-7.0, 7.0):
+            with self.subTest(dpitch=dpitch):
+                ey = -3.0 + dpitch
+                by = -0.10 + 0.24 * (dpitch / 11.5)
+                _sx, sy = apply_gaze_calibration(
+                    0.0, ey, profile, clamp=False,
+                    yaw=cal_yaw, pitch=cal_pitch + dpitch,
+                    eye_x=0.0, eye_y=ey, blend_x=0.0, blend_y=by,
+                )
+                self.assertGreaterEqual(sy, 0.43)
+                self.assertLessEqual(sy, 0.57)
+
+    def test_fit_vor_head_gains_stationary_head_keeps_defaults(self) -> None:
+        """When user holds head still during VOR step (std < 1.5 deg), default gains must not change."""
+        targets = get_calibration_targets(9)
+        rng = np.random.default_rng(2910)
+        dataset: dict[tuple[float, float], list[tuple[float, float, float, float, float, float]]] = {}
+        for sx, sy in targets:
+            ex = (sx - 0.50) * 50.0
+            ey = (sy - 0.50) * 30.0
+            dataset[(sx, sy)] = [
+                (
+                    ex + float(rng.normal(0.0, 0.2)),
+                    ey + float(rng.normal(0.0, 0.2)),
+                    float(rng.normal(0.0, 0.2)),
+                    float(rng.normal(0.0, 0.2)),
+                    ex / 35.0,
+                    ey / 25.0,
+                )
+                for _ in range(16)
+            ]
+
+        base = fit_gaze_calibration(dataset, trim_ratio=0.20, head_comp_gain=0.85)
+        self.assertFalse(base.vor_calibrated)
+
+        stationary_vor = [
+            (
+                float(rng.normal(0.0, 0.5)),
+                float(rng.normal(0.0, 0.5)),
+                float(rng.normal(0.0, 0.3)),
+                float(rng.normal(0.0, 0.3)),
+                float(rng.normal(0.0, 0.02)),
+                float(rng.normal(0.0, 0.02)),
+            )
+            for _ in range(40)
+        ]
+        updated = fit_vor_head_gains(base, stationary_vor, min_angle_std_deg=1.5)
+        self.assertFalse(updated.vor_calibrated)
+        self.assertAlmostEqual(updated.effective_head_comp_gain_x(), 0.85, places=9)
+        self.assertAlmostEqual(updated.effective_head_comp_gain_y(), 0.85, places=9)
 
     def test_gaze_offset_correction_in_apply_gaze_calibration(self) -> None:
         base_prof = CalibrationProfile(calibrated=True)
