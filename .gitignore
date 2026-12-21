@@ -20,6 +20,9 @@
 # Generated verification screenshots
 /app/shots/
 
+# Downloaded MediaPipe binary models
+app/models/*.task
+
 # Python caches, environments, and build outputs
 __pycache__/
 *.py[cod]

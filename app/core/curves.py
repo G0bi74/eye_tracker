@@ -98,7 +98,7 @@ def apply_pose_curves(
         gaze_x_out = 0.0
         gaze_y_out = 0.0
 
-    return Pose6DoF(
+    return pose.with_axes(
         x=x_out,
         y=y_out,
         z=z_out,
@@ -107,12 +107,4 @@ def apply_pose_curves(
         roll=roll_out,
         gaze_x=gaze_x_out,
         gaze_y=gaze_y_out,
-        face_detected=pose.face_detected,
-        confidence=pose.confidence,
-        face_rect=pose.face_rect,
-        left_eye_rect=pose.left_eye_rect,
-        right_eye_rect=pose.right_eye_rect,
-        left_pupil=pose.left_pupil,
-        right_pupil=pose.right_pupil,
-        landmarks=list(pose.landmarks) if pose.landmarks is not None else None,
     )

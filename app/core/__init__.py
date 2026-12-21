@@ -1,27 +1,61 @@
-"""Core data models, filtering, response curves, and gaze calibration math."""
+"""Core data models, filtering, response curves, 3D head pose geometry, and gaze calibration math."""
 
 from app.core.calibration_math import (
+    CALIBRATION_TARGETS_5PT,
+    CALIBRATION_TARGETS_9PT,
     apply_gaze_calibration,
     apply_recenter_offsets,
     compute_recenter_offsets,
     fit_gaze_calibration,
+    get_calibration_targets,
     trim_saccade_samples,
 )
 from app.core.curves import apply_curve, apply_pose_curves
 from app.core.filters import OneEuroFilter, PoseFilterBank
-from app.core.models import CalibrationProfile, Pose6DoF, TrackingFrame
+from app.core.head_pose_math import (
+    CANONICAL_FACE_MODEL_3D,
+    CORE_PNP_LANDMARK_IDS,
+    EXTENDED_PNP_LANDMARK_IDS,
+    apply_camera_mount_compensation,
+    build_camera_matrix,
+    compute_iris_gaze_features,
+    euler_to_rotation_matrix,
+    rotation_matrix_to_euler,
+    solve_head_pose_pnp,
+)
+from app.core.models import (
+    VALID_CALIBRATION_MODELS,
+    VALID_CALIBRATION_MODES,
+    CalibrationProfile,
+    Pose6DoF,
+    TrackingFrame,
+)
 
 __all__ = [
+    "CALIBRATION_TARGETS_5PT",
+    "CALIBRATION_TARGETS_9PT",
+    "CANONICAL_FACE_MODEL_3D",
+    "CORE_PNP_LANDMARK_IDS",
     "CalibrationProfile",
+    "EXTENDED_PNP_LANDMARK_IDS",
     "OneEuroFilter",
     "Pose6DoF",
     "PoseFilterBank",
     "TrackingFrame",
+    "VALID_CALIBRATION_MODELS",
+    "VALID_CALIBRATION_MODES",
+    "apply_camera_mount_compensation",
     "apply_curve",
     "apply_gaze_calibration",
     "apply_pose_curves",
     "apply_recenter_offsets",
+    "build_camera_matrix",
+    "compute_iris_gaze_features",
     "compute_recenter_offsets",
+    "euler_to_rotation_matrix",
     "fit_gaze_calibration",
+    "get_calibration_targets",
+    "rotation_matrix_to_euler",
+    "solve_head_pose_pnp",
     "trim_saccade_samples",
 ]

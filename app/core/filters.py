@@ -211,7 +211,7 @@ class PoseFilterBank:
 
     def filter_pose(self, t: float, pose: Pose6DoF) -> Pose6DoF:
         """Filter all 8 axes of ``pose`` at timestamp ``t`` and return a new ``Pose6DoF``."""
-        return Pose6DoF(
+        return pose.with_axes(
             x=self.filters["x"].filter(t, pose.x),
             y=self.filters["y"].filter(t, pose.y),
             z=self.filters["z"].filter(t, pose.z),
@@ -220,12 +220,4 @@ class PoseFilterBank:
             roll=self.filters["roll"].filter(t, pose.roll),
             gaze_x=self.filters["gaze_x"].filter(t, pose.gaze_x),
             gaze_y=self.filters["gaze_y"].filter(t, pose.gaze_y),
-            face_detected=pose.face_detected,
-            confidence=pose.confidence,
-            face_rect=pose.face_rect,
-            left_eye_rect=pose.left_eye_rect,
-            right_eye_rect=pose.right_eye_rect,
-            left_pupil=pose.left_pupil,
-            right_pupil=pose.right_pupil,
-            landmarks=list(pose.landmarks) if pose.landmarks is not None else None,
         )

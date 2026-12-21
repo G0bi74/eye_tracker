@@ -9,6 +9,7 @@ Follows the unified coordinate convention from ``app.core.models``:
 from __future__ import annotations
 
 import math
+import time
 from typing import Optional
 
 import cv2
@@ -112,17 +113,30 @@ class HaarFaceTracker(BaseTracker):
 
     def process(self, frame_bgr: np.ndarray) -> Pose6DoF:
         """Detect face and pupils from ``frame_bgr`` without mutating the input array."""
+        t_start = time.perf_counter()
         if (
             frame_bgr is None
             or not isinstance(frame_bgr, np.ndarray)
             or frame_bgr.size == 0
             or frame_bgr.ndim < 2
         ):
-            return Pose6DoF(face_detected=False, confidence=0.0)
+            return Pose6DoF(
+                face_detected=False,
+                confidence=0.0,
+                head_pose_source="heuristic",
+                tracker_name=self.name,
+                processing_ms=(time.perf_counter() - t_start) * 1000.0,
+            )
 
         h, w = frame_bgr.shape[:2]
         if h <= 0 or w <= 0:
-            return Pose6DoF(face_detected=False, confidence=0.0)
+            return Pose6DoF(
+                face_detected=False,
+                confidence=0.0,
+                head_pose_source="heuristic",
+                tracker_name=self.name,
+                processing_ms=(time.perf_counter() - t_start) * 1000.0,
+            )
 
         if frame_bgr.ndim == 2:
             gray = frame_bgr
@@ -134,7 +148,13 @@ class HaarFaceTracker(BaseTracker):
         gray_eq = self.clahe.apply(gray)
 
         if self.face_cascade.empty():
-            return Pose6DoF(face_detected=False, confidence=0.0)
+            return Pose6DoF(
+                face_detected=False,
+                confidence=0.0,
+                head_pose_source="heuristic",
+                tracker_name=self.name,
+                processing_ms=(time.perf_counter() - t_start) * 1000.0,
+            )
 
         faces = self.face_cascade.detectMultiScale(
             gray_eq,
@@ -174,7 +194,13 @@ class HaarFaceTracker(BaseTracker):
                 self.missed_frames = 0
 
         if self.tracked_face is None:
-            return Pose6DoF(face_detected=False, confidence=0.0)
+            return Pose6DoF(
+                face_detected=False,
+                confidence=0.0,
+                head_pose_source="heuristic",
+                tracker_name=self.name,
+                processing_ms=(time.perf_counter() - t_start) * 1000.0,
+            )
 
         fx = max(0, min(w - 1, int(self.tracked_face[0])))
         fy = max(0, min(h - 1, int(self.tracked_face[1])))
@@ -259,4 +285,7 @@ class HaarFaceTracker(BaseTracker):
             left_pupil=left_pupil,
             right_pupil=right_pupil,
             landmarks=None,
+            head_pose_source="heuristic",
+            tracker_name=self.name,
+            processing_ms=(time.perf_counter() - t_start) * 1000.0,
         )

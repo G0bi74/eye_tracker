@@ -48,6 +48,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Force synthetic simulation mode (no physical camera required).",
     )
     parser.add_argument(
+        "--tracker",
+        type=str,
+        choices=("mediapipe", "haar"),
+        default=None,
+        help="Select tracking backend engine ('mediapipe' 3D or 'haar' fallback).",
+    )
+    parser.add_argument(
         "--settings",
         type=str,
         default=None,
@@ -69,6 +76,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         video_path=args.video,
         sim_mode=args.sim,
         settings_path=args.settings,
+        tracker_backend=args.tracker,
     )
     window.show()
 

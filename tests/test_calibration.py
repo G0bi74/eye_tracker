@@ -12,6 +12,7 @@ from app.core.calibration_math import (
     apply_recenter_offsets,
     compute_recenter_offsets,
     fit_gaze_calibration,
+    get_calibration_targets,
     trim_saccade_samples,
 )
 from app.core.models import CalibrationProfile, Pose6DoF
@@ -219,6 +220,130 @@ class TestCalibrationMath(unittest.TestCase):
         moved_centered = apply_recenter_offsets(moved_raw, prev_offsets)
         self.assertAlmostEqual(moved_centered.yaw, 6.5, places=12)
         self.assertAlmostEqual(moved_centered.pitch, -4.0, places=12)
+
+    def test_get_calibration_targets_5pt_and_9pt(self) -> None:
+        t5 = get_calibration_targets(5)
+        self.assertEqual(len(t5), 5)
+        self.assertEqual(t5[0], (0.50, 0.50))
+        self.assertEqual(len(set(t5)), 5)
+
+        t9 = get_calibration_targets(9)
+        self.assertEqual(len(t9), 9)
+        self.assertEqual(t9[0], (0.50, 0.50))
+        self.assertEqual(len(set(t9)), 9)
+        xs = sorted({p[0] for p in t9})
+        ys = sorted({p[1] for p in t9})
+        self.assertEqual(xs, [0.10, 0.50, 0.90])
+        self.assertEqual(ys, [0.10, 0.50, 0.90])
+
+    def test_nine_point_poly_head_calibration_with_noise_and_real_rmse(self) -> None:
+        """9-point calibration with 4-tuple (gx, gy, yaw, pitch) samples and head movement."""
+        targets = get_calibration_targets(9)
+        fov_x, fov_y = 50.0, 30.0
+        rng = np.random.default_rng(2026)
+
+        # Synthetic head-coupled ground-truth sensor model:
+        #   sx ~= 0.50 + 0.012*gx + 0.004*yaw + 0.00003*gx^2
+        #   sy ~= 0.50 + 0.016*gy - 0.005*pitch + 0.00002*gy^2
+        def _synth_gaze(sx: float, sy: float, yaw: float, pitch: float) -> tuple[float, float]:
+            gx = (sx - 0.50 - 0.004 * yaw) / 0.012
+            gy = (sy - 0.50 + 0.005 * pitch) / 0.016
+            # Refine 4 fixed-point iterations so quadratic term matches exact ground truth
+            for _ in range(4):
+                gx = (sx - 0.50 - 0.004 * yaw - 0.00003 * gx * gx) / 0.012
+                gy = (sy - 0.50 + 0.005 * pitch - 0.00002 * gy * gy) / 0.016
+            return (gx, gy)
+
+        dataset: dict[tuple[float, float], list[tuple[float, float, float, float]]] = {}
+        for sx, sy in targets:
+            samples: list[tuple[float, float, float, float]] = []
+            # First 8 of 32 samples (25%) are saccade transition outliers
+            for _ in range(8):
+                samples.append((88.0, -77.0, 0.0, 0.0))
+            for _ in range(24):
+                yaw = float(rng.uniform(-12.0, 12.0))
+                pitch = float(rng.uniform(-8.0, 8.0))
+                gx0, gy0 = _synth_gaze(sx, sy, yaw, pitch)
+                samples.append(
+                    (
+                        gx0 + float(rng.normal(0.0, 0.35)),
+                        gy0 + float(rng.normal(0.0, 0.35)),
+                        yaw,
+                        pitch,
+                    )
+                )
+            dataset[(sx, sy)] = samples
+
+        profile = fit_gaze_calibration(
+            dataset,
+            trim_ratio=0.25,
+            screen_fov_deg_x=fov_x,
+            screen_fov_deg_y=fov_y,
+        )
+        self.assertTrue(profile.calibrated)
+        self.assertEqual(profile.model_type, "poly_head")
+        self.assertEqual(profile.calibration_mode, "9pt")
+        self.assertEqual(profile.point_count, 9)
+        self.assertIsNotNone(profile.feature_weights_x)
+        self.assertIsNotNone(profile.feature_weights_y)
+        self.assertEqual(len(profile.feature_weights_x), 8)
+        self.assertEqual(len(profile.feature_weights_y), 8)
+        self.assertGreater(profile.rmse_norm, 0.0)
+        self.assertGreater(profile.rmse_deg, 0.0)
+
+        # Independently verify exact RMSE computation over trimmed 4-tuple samples
+        sq_norm_errs: list[float] = []
+        sq_deg_errs: list[float] = []
+        for (sx, sy), raw_samples in dataset.items():
+            for gx, gy, yaw, pitch in trim_saccade_samples(raw_samples, trim_ratio=0.25):
+                px, py = apply_gaze_calibration(gx, gy, profile, clamp=False, yaw=yaw, pitch=pitch)
+                ex = px - sx
+                ey = py - sy
+                sq_norm_errs.append(ex * ex + ey * ey)
+                sq_deg_errs.append((ex * fov_x) ** 2 + (ey * fov_y) ** 2)
+
+        self.assertAlmostEqual(
+            profile.rmse_norm, math.sqrt(sum(sq_norm_errs) / len(sq_norm_errs)), places=9
+        )
+        self.assertAlmostEqual(
+            profile.rmse_deg, math.sqrt(sum(sq_deg_errs) / len(sq_deg_errs)), places=9
+        )
+
+        # Check accurate predictions across all 9 targets under non-zero head pose
+        for sx, sy in targets:
+            gx0, gy0 = _synth_gaze(sx, sy, yaw=10.0, pitch=-6.0)
+            pred_x, pred_y = apply_gaze_calibration(gx0, gy0, profile, clamp=True, yaw=10.0, pitch=-6.0)
+            self.assertAlmostEqual(pred_x, sx, delta=0.025)
+            self.assertAlmostEqual(pred_y, sy, delta=0.025)
+
+    def test_five_point_linear_head_calibration(self) -> None:
+        targets = get_calibration_targets(5)
+        rng = np.random.default_rng(77)
+        dataset: dict[tuple[float, float], list[tuple[float, float, float, float]]] = {}
+        for sx, sy in targets:
+            samples: list[tuple[float, float, float, float]] = []
+            for _ in range(20):
+                yaw = float(rng.uniform(-10.0, 10.0))
+                pitch = float(rng.uniform(-8.0, 8.0))
+                gx = (sx - 0.50 - 0.005 * yaw) / 0.012
+                gy = (sy - 0.50 + 0.004 * pitch) / 0.016
+                samples.append((gx, gy, yaw, pitch))
+            dataset[(sx, sy)] = samples
+
+        profile = fit_gaze_calibration(dataset, trim_ratio=0.25)
+        self.assertTrue(profile.calibrated)
+        self.assertEqual(profile.model_type, "linear_head")
+        self.assertEqual(profile.calibration_mode, "5pt")
+        self.assertEqual(profile.point_count, 5)
+        self.assertEqual(len(profile.feature_weights_x or []), 5)
+        self.assertEqual(len(profile.feature_weights_y or []), 5)
+
+        for sx, sy in targets:
+            gx = (sx - 0.50 - 0.005 * 8.0) / 0.012
+            gy = (sy - 0.50 + 0.004 * -5.0) / 0.016
+            px, py = apply_gaze_calibration(gx, gy, profile, clamp=True, yaw=8.0, pitch=-5.0)
+            self.assertAlmostEqual(px, sx, delta=0.01)
+            self.assertAlmostEqual(py, sy, delta=0.01)
 
 
 if __name__ == "__main__":

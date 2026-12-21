@@ -1,8 +1,10 @@
-"""Fullscreen 5-point gaze calibration wizard consuming raw tracking poses.
+"""Fullscreen 5- or 9-point gaze calibration wizard consuming raw tracking poses.
 
-Collects per-target raw ``(gaze_x, gaze_y)`` samples, fits a least-squares affine
-model via ``app.core.calibration_math.fit_gaze_calibration()``, reports real
-RMSE accuracy metrics, and manages all timers/signal connections cleanly on exit.
+Collects per-target 4-tuple ``(gaze_x, gaze_y, yaw, pitch)`` samples while
+skipping frames with lost face or ``is_blinking=True``, fits a head-compensated
+regression model via ``app.core.calibration_math.fit_gaze_calibration()``,
+reports real RMSE metrics/mode/model/engine, and cleans up all timers and signal
+connections on exit.
 """
 
 from __future__ import annotations
@@ -34,8 +36,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.calibration_math import fit_gaze_calibration
+from app.core.calibration_math import fit_gaze_calibration, get_calibration_targets
 from app.core.models import CalibrationProfile, Pose6DoF, default_recenter_offsets
+from app.tracking.camera_worker import tracker_display_label
+
+_TARGET_POSITION_NAMES: dict[tuple[float, float], str] = {
+    (0.50, 0.50): "Środek ekranu",
+    (0.10, 0.10): "Górny lewy narożnik",
+    (0.50, 0.10): "Górna krawędź (środek)",
+    (0.90, 0.10): "Górny prawy narożnik",
+    (0.10, 0.50): "Lewa krawędź (środek)",
+    (0.90, 0.50): "Prawa krawędź (środek)",
+    (0.10, 0.90): "Dolny lewy narożnik",
+    (0.50, 0.90): "Dolna krawędź (środek)",
+    (0.90, 0.90): "Dolny prawy narożnik",
+}
+
+_MODEL_LABELS: dict[str, str] = {
+    "poly_head": "Wielomianowy z kompensacją głowy (poly_head)",
+    "linear_head": "Liniowy z kompensacją głowy (linear_head)",
+    "affine": "Afiniczny 2D (affine)",
+}
 
 
 def calibration_quality_label(profile: CalibrationProfile) -> tuple[str, str]:
@@ -51,6 +72,22 @@ def calibration_quality_label(profile: CalibrationProfile) -> tuple[str, str]:
     return ("Niska — zalecana powtórna kalibracja", "#ef4444")
 
 
+def calibration_model_label(model_type: str) -> str:
+    """Return a readable Polish label for ``CalibrationProfile.model_type``."""
+    return _MODEL_LABELS.get((model_type or "").strip().lower(), model_type or "affine")
+
+
+def _build_labeled_targets(num_points: int) -> list[tuple[float, float, str]]:
+    coords = get_calibration_targets(num_points)
+    total = len(coords)
+    labeled: list[tuple[float, float, str]] = []
+    for idx, (tx, ty) in enumerate(coords):
+        key = (round(float(tx), 2), round(float(ty), 2))
+        pos_name = _TARGET_POSITION_NAMES.get(key, f"Cel ({tx:.2f}, {ty:.2f})")
+        labeled.append((float(tx), float(ty), f"Punkt {idx + 1}/{total}: {pos_name}"))
+    return labeled
+
+
 class GazeDotCanvas(QWidget):
     """Fullscreen dark canvas drawing the pulsing gaze target and collection arc."""
 
@@ -62,14 +99,14 @@ class GazeDotCanvas(QWidget):
         self.label: str = ""
         self.progress: float = 0.0
         self._target_started_at: float = 0.0
-        self._duration_sec: float = 1.8
+        self._duration_sec: float = 1.6
 
     def set_target(
         self,
         x: float,
         y: float,
         label: str,
-        duration_ms: int = 1800,
+        duration_ms: int = 1600,
     ) -> None:
         self.tx = float(x)
         self.ty = float(y)
@@ -134,11 +171,9 @@ class GazeDotCanvas(QWidget):
 
 
 class CalibrationWizard(QDialog):
-    """3-step fullscreen gaze calibration wizard using raw pose samples."""
+    """3-step fullscreen 5- or 9-point gaze calibration wizard using raw poses."""
 
     calibration_completed = Signal(object)  # emits CalibrationProfile
-
-    POINT_DURATION_MS: int = 1800
 
     def __init__(
         self,
@@ -146,8 +181,14 @@ class CalibrationWizard(QDialog):
         camera_worker=None,
         screen_index: int = 0,
         recenter_offsets: Optional[Mapping[str, float]] = None,
+        num_points: int = 9,
+        tracker_label: str = "",
     ) -> None:
         super().__init__(parent)
+        self.num_points: int = 5 if int(num_points) <= 5 else 9
+        self.point_duration_ms: int = 1500 if self.num_points >= 9 else 1800
+        self.tracker_label: str = str(tracker_label).strip()
+
         self.setWindowTitle("Kreator Kalibracji - Beam Eye Tracker")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setModal(True)
@@ -198,25 +239,25 @@ class CalibrationWizard(QDialog):
             if recenter_offsets is not None
             else default_recenter_offsets()
         )
+        self._observed_tracker_name: str = ""
 
         self.current_step: int = 0
         self.current_point_idx: int = 0
         self.hold_timer: int = 0
         self.pulse_phase: float = 0.0
+        self.skipped_blink_frames: int = 0
         self.fitted_profile: CalibrationProfile = CalibrationProfile(
             recenter_offsets=dict(self._initial_recenter_offsets)
         )
 
-        # 5 Fullscreen Calibration Targets across screen center & corners
-        self.calibration_points: list[tuple[float, float, str]] = [
-            (0.50, 0.50, "Punkt 1: Środek ekranu"),
-            (0.10, 0.10, "Punkt 2: Górny lewy narożnik"),
-            (0.90, 0.10, "Punkt 3: Górny prawy narożnik"),
-            (0.90, 0.90, "Punkt 4: Dolny prawy narożnik"),
-            (0.10, 0.90, "Punkt 5: Dolny lewy narożnik"),
-        ]
-        # Per-target raw (gaze_x, gaze_y) sample buckets
-        self.target_samples: dict[tuple[float, float], list[tuple[float, float]]] = {}
+        # 5-point or 9-point (3x3) calibration targets from calibration_math
+        self.calibration_points: list[tuple[float, float, str]] = (
+            _build_labeled_targets(self.num_points)
+        )
+        # Per-target raw 4-tuple (gaze_x, gaze_y, yaw, pitch) sample buckets
+        self.target_samples: dict[
+            tuple[float, float], list[tuple[float, float, float, float]]
+        ] = {}
 
         self.init_ui()
 
@@ -243,7 +284,10 @@ class CalibrationWizard(QDialog):
 
         # Top Bar with Step & ESC hint
         top_bar = QHBoxLayout()
-        self.header_title = QLabel("BEAM EYE TRACKER — KALIBRACJA PEŁNOEKRANOWA")
+        mode_tag = "9-PUNKTOWA (3×3)" if self.num_points >= 9 else "5-PUNKTOWA"
+        self.header_title = QLabel(
+            f"BEAM EYE TRACKER — KALIBRACJA PEŁNOEKRANOWA {mode_tag}"
+        )
         self.header_title.setStyleSheet(
             "font-size: 22px; font-weight: bold; color: #ffffff; letter-spacing: 1px;"
         )
@@ -386,6 +430,9 @@ class CalibrationWizard(QDialog):
         if self._cleaned_up:
             return
 
+        if raw_pose.tracker_name:
+            self._observed_tracker_name = raw_pose.tracker_name
+
         if self.current_step == 0:
             pix = QPixmap.fromImage(img).scaled(
                 self.align_cam_view.size(),
@@ -420,7 +467,9 @@ class CalibrationWizard(QDialog):
                 self.align_progress.setValue(self.hold_timer)
                 if self.hold_timer >= 100:
                     self.btn_action.setEnabled(True)
-                    self.btn_action.setText("Rozpocznij Kalibrację Pełnoekranową")
+                    self.btn_action.setText(
+                        f"Rozpocznij Kalibrację ({self.num_points} pkt)"
+                    )
             else:
                 self.hold_timer = max(0, self.hold_timer - 2)
                 self.align_progress.setValue(self.hold_timer)
@@ -430,14 +479,21 @@ class CalibrationWizard(QDialog):
                 self.align_status.setStyleSheet("font-size: 16px; color: #f59e0b;")
 
         elif self.current_step == 1:
-            if (
-                raw_pose.face_detected
-                and 0 <= self.current_point_idx < len(self.calibration_points)
-            ):
+            if not raw_pose.face_detected:
+                return
+            if raw_pose.is_blinking:
+                self.skipped_blink_frames += 1
+                return
+            if 0 <= self.current_point_idx < len(self.calibration_points):
                 tx, ty, _ = self.calibration_points[self.current_point_idx]
                 key = (tx, ty)
                 self.target_samples.setdefault(key, []).append(
-                    (float(raw_pose.gaze_x), float(raw_pose.gaze_y))
+                    (
+                        float(raw_pose.gaze_x),
+                        float(raw_pose.gaze_y),
+                        float(raw_pose.yaw),
+                        float(raw_pose.pitch),
+                    )
                 )
 
     def update_animation(self) -> None:
@@ -445,38 +501,32 @@ class CalibrationWizard(QDialog):
         if self.current_step == 1:
             self.page_gaze.update_progress()
 
+    def _start_target_sequence(self, retry: bool = False) -> None:
+        self.current_step = 1
+        self.step_label.setText(
+            "Krok 2 z 3: Powtórzenie kalibracji — skup wzrok na punktach"
+            if retry
+            else f"Krok 2 z 3: Skup wzrok kolejno na {self.num_points} pulsujących punktach ekranu"
+        )
+        self.step_progress.setValue(2)
+        self.stack.setCurrentIndex(1)
+        self.btn_action.setVisible(False)
+        self.current_point_idx = 0
+        self.skipped_blink_frames = 0
+        self.target_samples = {
+            (pt[0], pt[1]): [] for pt in self.calibration_points
+        }
+        self.advance_gaze_point()
+
     def on_action_clicked(self) -> None:
         if self.current_step == 0:
-            self.current_step = 1
-            self.step_label.setText(
-                "Krok 2 z 3: Skup wzrok kolejno na pulsujących punktach ekranu"
-            )
-            self.step_progress.setValue(2)
-            self.stack.setCurrentIndex(1)
-            self.btn_action.setVisible(False)
-            self.current_point_idx = 0
-            self.target_samples = {
-                (pt[0], pt[1]): [] for pt in self.calibration_points
-            }
-            self.advance_gaze_point()
+            self._start_target_sequence(retry=False)
         elif self.current_step == 2:
             if self.fitted_profile.calibrated:
                 self.calibration_completed.emit(self.fitted_profile)
                 self.accept()
             else:
-                # Allow retrying calibration immediately when no face samples were captured
-                self.current_step = 1
-                self.step_label.setText(
-                    "Krok 2 z 3: Powtórzenie kalibracji — skup wzrok na punktach"
-                )
-                self.step_progress.setValue(2)
-                self.stack.setCurrentIndex(1)
-                self.btn_action.setVisible(False)
-                self.current_point_idx = 0
-                self.target_samples = {
-                    (pt[0], pt[1]): [] for pt in self.calibration_points
-                }
-                self.advance_gaze_point()
+                self._start_target_sequence(retry=True)
 
     def advance_gaze_point(self) -> None:
         if self._cleaned_up:
@@ -487,8 +537,10 @@ class CalibrationWizard(QDialog):
             return
 
         tx, ty, label = self.calibration_points[self.current_point_idx]
-        self.page_gaze.set_target(tx, ty, label, duration_ms=self.POINT_DURATION_MS)
-        self.point_timer.start(self.POINT_DURATION_MS)
+        self.page_gaze.set_target(
+            tx, ty, label, duration_ms=self.point_duration_ms
+        )
+        self.point_timer.start(self.point_duration_ms)
 
     def on_point_finished(self) -> None:
         if self._cleaned_up or self.current_step != 1:
@@ -509,6 +561,21 @@ class CalibrationWizard(QDialog):
         total_samples = sum(len(v) for v in self.target_samples.values())
         quality_text, quality_color = calibration_quality_label(self.fitted_profile)
 
+        mode_str = (
+            "9 pkt (siatka 3×3)"
+            if self.fitted_profile.calibration_mode == "9pt" or self.num_points >= 9
+            else "5 pkt"
+        )
+        model_str = calibration_model_label(self.fitted_profile.model_type)
+        engine_str = (
+            self.tracker_label
+            or (
+                tracker_display_label(self._observed_tracker_name)
+                if self._observed_tracker_name
+                else "Nieznany"
+            )
+        )
+
         if self.fitted_profile.calibrated:
             self.step_label.setText("Krok 3 z 3: Kalibracja zakończona")
             self.res_icon.setText("✓")
@@ -518,10 +585,12 @@ class CalibrationWizard(QDialog):
             self.res_title.setText("Kalibracja Pełnoekranowa Ukończona")
             self.res_detail.setText(
                 f"Jakość dopasowania: <b style='color: {quality_color};'>{quality_text}</b><br>"
-                f"Zmierzony błąd kątowy (RMSE): <b>{self.fitted_profile.rmse_deg:.2f}°</b><br>"
-                f"Błąd znormalizowany ekranu: <b>{self.fitted_profile.rmse_norm * 100.0:.1f}%</b><br>"
-                f"Zebrane punkty: <b>{self.fitted_profile.point_count} / {len(self.calibration_points)}</b> "
-                f"(próbek: {total_samples})"
+                f"Zmierzony błąd kątowy (RMSE): <b>{self.fitted_profile.rmse_deg:.2f}°</b> "
+                f"(ekran: <b>{self.fitted_profile.rmse_norm * 100.0:.1f}%</b>)<br>"
+                f"Tryb: <b>{mode_str}</b> | Model: <b>{model_str}</b><br>"
+                f"Aktywny silnik: <b>{engine_str}</b> | "
+                f"Punkty: <b>{self.fitted_profile.point_count} / {len(self.calibration_points)}</b> "
+                f"(próbek: {total_samples}, pominięto mrugnięcia: {self.skipped_blink_frames})"
             )
             self.btn_action.setText("Zapisz i Zastosuj Profil")
             self.btn_action.setEnabled(True)
@@ -537,7 +606,9 @@ class CalibrationWizard(QDialog):
             self.res_title.setText("Kalibracja Nieudana")
             self.res_detail.setText(
                 f"Jakość dopasowania: <b style='color: #ef4444;'>{quality_text}</b><br>"
-                f"Zebrane punkty: <b>0 / {len(self.calibration_points)}</b> (próbek: {total_samples})<br>"
+                f"Tryb: <b>{mode_str}</b> | Silnik: <b>{engine_str}</b><br>"
+                f"Zebrane punkty: <b>0 / {len(self.calibration_points)}</b> "
+                f"(próbek: {total_samples})<br>"
                 "Upewnij się, że twarz jest dobrze widoczna w kamerze i spróbuj ponownie."
             )
             self.btn_action.setText("Spróbuj Ponownie")

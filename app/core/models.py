@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 Rect = tuple[int, int, int, int]
 Point2D = tuple[int, int]
+Point2DF = tuple[float, float]
 Landmark2D = tuple[float, float]
 
 RECENTER_AXES: tuple[str, ...] = (
@@ -36,6 +37,9 @@ RECENTER_AXES: tuple[str, ...] = (
     "gaze_x",
     "gaze_y",
 )
+
+VALID_CALIBRATION_MODELS: tuple[str, ...] = ("affine", "linear_head", "poly_head")
+VALID_CALIBRATION_MODES: tuple[str, ...] = ("5pt", "9pt")
 
 DEFAULT_GAZE_AX: float = 1.0 / 90.0
 DEFAULT_GAZE_BY: float = 1.0 / 60.0
@@ -69,8 +73,19 @@ class Pose6DoF:
     right_pupil: Optional[Point2D] = None
     landmarks: Optional[list[Landmark2D]] = None
 
+    # Etap 2: 3D landmark, iris gaze, blink state, and tracker telemetry metadata
+    left_iris_center: Optional[Point2DF] = None
+    right_iris_center: Optional[Point2DF] = None
+    left_eye_ratio: Optional[Point2DF] = None
+    right_eye_ratio: Optional[Point2DF] = None
+    is_blinking: bool = False
+    head_pose_source: str = "heuristic"
+    tracker_name: str = ""
+    mesh_contours: Optional[list[list[Point2DF]]] = None
+    processing_ms: float = 0.0
+
     def copy(self) -> Pose6DoF:
-        """Return a shallow-safe copy of this pose (duplicating mutable landmark list)."""
+        """Return a safe copy of this pose (duplicating mutable lists/contours)."""
         return Pose6DoF(
             x=float(self.x),
             y=float(self.y),
@@ -88,7 +103,52 @@ class Pose6DoF:
             left_pupil=self.left_pupil,
             right_pupil=self.right_pupil,
             landmarks=list(self.landmarks) if self.landmarks is not None else None,
+            left_iris_center=self.left_iris_center,
+            right_iris_center=self.right_iris_center,
+            left_eye_ratio=self.left_eye_ratio,
+            right_eye_ratio=self.right_eye_ratio,
+            is_blinking=bool(self.is_blinking),
+            head_pose_source=str(self.head_pose_source),
+            tracker_name=str(self.tracker_name),
+            mesh_contours=(
+                [list(contour) for contour in self.mesh_contours]
+                if self.mesh_contours is not None
+                else None
+            ),
+            processing_ms=float(self.processing_ms),
         )
+
+    def with_axes(
+        self,
+        *,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        z: Optional[float] = None,
+        yaw: Optional[float] = None,
+        pitch: Optional[float] = None,
+        roll: Optional[float] = None,
+        gaze_x: Optional[float] = None,
+        gaze_y: Optional[float] = None,
+    ) -> Pose6DoF:
+        """Return a copy of this pose with updated numeric axes and all metadata preserved."""
+        cloned = self.copy()
+        if x is not None:
+            cloned.x = float(x)
+        if y is not None:
+            cloned.y = float(y)
+        if z is not None:
+            cloned.z = float(z)
+        if yaw is not None:
+            cloned.yaw = float(yaw)
+        if pitch is not None:
+            cloned.pitch = float(pitch)
+        if roll is not None:
+            cloned.roll = float(roll)
+        if gaze_x is not None:
+            cloned.gaze_x = float(gaze_x)
+        if gaze_y is not None:
+            cloned.gaze_y = float(gaze_y)
+        return cloned
 
 
 @dataclass
@@ -102,12 +162,12 @@ class TrackingFrame:
 
 @dataclass
 class CalibrationProfile:
-    """Affine gaze-to-screen calibration model and raw-pose recenter offsets.
+    """Gaze-to-screen calibration model and raw-pose recenter offsets.
 
-    Maps raw gaze ``(gx, gy)`` (with ``+gx`` right, ``+gy`` down) to normalized
-    screen coordinates ``(sx, sy)`` in ``[0.0, 1.0]``:
-        sx = ax * gx + bx * gy + cx
-        sy = ay * gx + by * gy + cy
+    Supports three regression models:
+    - ``"affine"``: ``sx = ax*gx + bx*gy + cx``, ``sy = ay*gx + by*gy + cy``
+    - ``"linear_head"``: 5-feature linear model ``[1, gx, gy, yaw, pitch]``
+    - ``"poly_head"``: 8-feature polynomial model ``[1, gx, gy, yaw, pitch, gx^2, gy^2, gx*gy]``
     """
 
     ax: float = DEFAULT_GAZE_AX
@@ -121,6 +181,12 @@ class CalibrationProfile:
     point_count: int = 0
     calibrated: bool = False
     recenter_offsets: dict[str, float] = field(default_factory=default_recenter_offsets)
+
+    # Etap 2: head-compensated linear / polynomial calibration metadata
+    model_type: str = "affine"
+    calibration_mode: str = "5pt"
+    feature_weights_x: Optional[list[float]] = None
+    feature_weights_y: Optional[list[float]] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize calibration profile to a JSON-compatible dictionary."""
@@ -139,6 +205,18 @@ class CalibrationProfile:
             "point_count": int(self.point_count),
             "calibrated": bool(self.calibrated),
             "recenter_offsets": offsets,
+            "model_type": str(self.model_type),
+            "calibration_mode": str(self.calibration_mode),
+            "feature_weights_x": (
+                [float(v) for v in self.feature_weights_x]
+                if self.feature_weights_x is not None
+                else None
+            ),
+            "feature_weights_y": (
+                [float(v) for v in self.feature_weights_y]
+                if self.feature_weights_y is not None
+                else None
+            ),
         }
 
     @classmethod
@@ -169,6 +247,28 @@ class CalibrationProfile:
             except (TypeError, ValueError):
                 return default
 
+        def _float_list(key: str) -> Optional[list[float]]:
+            raw = data.get(key)
+            if not isinstance(raw, list):
+                return None
+            try:
+                return [float(v) for v in raw]
+            except (TypeError, ValueError):
+                return None
+
+        model_type = str(data.get("model_type", defaults.model_type)).strip().lower()
+        if model_type not in VALID_CALIBRATION_MODELS:
+            model_type = defaults.model_type
+
+        calibration_mode = str(
+            data.get("calibration_mode", defaults.calibration_mode)
+        ).strip().lower()
+        if calibration_mode not in VALID_CALIBRATION_MODES:
+            calibration_mode = defaults.calibration_mode
+
+        weights_x = _float_list("feature_weights_x")
+        weights_y = _float_list("feature_weights_y")
+
         return cls(
             ax=_float("ax", defaults.ax),
             bx=_float("bx", defaults.bx),
@@ -181,4 +281,8 @@ class CalibrationProfile:
             point_count=max(0, _int("point_count", defaults.point_count)),
             calibrated=bool(data.get("calibrated", defaults.calibrated)),
             recenter_offsets=offsets,
+            model_type=model_type,
+            calibration_mode=calibration_mode,
+            feature_weights_x=weights_x,
+            feature_weights_y=weights_y,
         )

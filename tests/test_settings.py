@@ -147,6 +147,70 @@ class TestSettingsStore(unittest.TestCase):
             p = save_settings(sanitized, Path(tmp) / "direct.json")
             self.assertTrue(p.is_file())
 
+    def test_etap2_settings_and_poly_head_calibration_roundtrip(self) -> None:
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap2_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            wx = [0.5, 0.012, 0.0001, 0.004, -0.0002, 0.00003, 0.0, 0.00001]
+            wy = [0.5, -0.0002, 0.016, 0.0001, -0.005, 0.0, 0.00002, 0.0]
+            cal = CalibrationProfile(
+                ax=wx[1],
+                bx=wx[2],
+                cx=wx[0],
+                ay=wy[1],
+                by=wy[2],
+                cy=wy[0],
+                rmse_norm=0.012,
+                rmse_deg=0.58,
+                point_count=9,
+                calibrated=True,
+                model_type="poly_head",
+                calibration_mode="9pt",
+                feature_weights_x=wx,
+                feature_weights_y=wy,
+            )
+
+            settings = AppSettings(
+                camera_position="left",
+                camera_tilt_deg=11.5,
+                tracker_backend="haar",
+                calibration_points=5,
+                show_mesh=False,
+                show_gaze_ray=False,
+                calibration=cal,
+            )
+
+            store.save(settings)
+            loaded = store.load()
+            self.assertEqual(loaded.camera_position, "left")
+            self.assertAlmostEqual(loaded.camera_tilt_deg, 11.5)
+            self.assertEqual(loaded.tracker_backend, "haar")
+            self.assertEqual(loaded.calibration_points, 5)
+            self.assertIs(loaded.show_mesh, False)
+            self.assertIs(loaded.show_gaze_ray, False)
+            self.assertEqual(loaded.calibration.model_type, "poly_head")
+            self.assertEqual(loaded.calibration.calibration_mode, "9pt")
+            self.assertEqual(loaded.calibration.feature_weights_x, wx)
+            self.assertEqual(loaded.calibration.feature_weights_y, wy)
+
+            # Invalid Etap 2 values fall back safely
+            sanitized = AppSettings.from_dict(
+                {
+                    "tracker_backend": "nonexistent",
+                    "calibration_points": 7,
+                    "camera_position": "right",
+                    "calibration": {"model_type": "invalid_model", "calibration_mode": "99pt"},
+                },
+                mechanics=mechanics,
+            )
+            self.assertEqual(sanitized.tracker_backend, "mediapipe")
+            self.assertEqual(sanitized.calibration_points, 9)
+            self.assertEqual(sanitized.camera_position, "right")
+            self.assertEqual(sanitized.calibration.model_type, "affine")
+            self.assertEqual(sanitized.calibration.calibration_mode, "5pt")
+
 
 if __name__ == "__main__":
     unittest.main()

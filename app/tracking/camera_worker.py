@@ -12,7 +12,7 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Iterator, Mapping, Optional
+from typing import Iterator, Mapping, Optional, Union
 
 import cv2
 import numpy as np
@@ -24,16 +24,59 @@ from app.config.settings_store import AppSettings
 from app.core.calibration_math import apply_recenter_offsets, compute_recenter_offsets
 from app.core.curves import apply_pose_curves
 from app.core.filters import PoseFilterBank
-from app.core.models import Pose6DoF, default_recenter_offsets
+from app.core.head_pose_math import apply_camera_mount_compensation
+from app.core.models import Point2DF, Pose6DoF, default_recenter_offsets
 from app.tracking.base import BaseTracker
 from app.tracking.haar_tracker import HaarFaceTracker
+from app.tracking.landmark_tracker import MediaPipeLandmarkTracker
+
+_TRACKER_LABELS: dict[str, str] = {
+    "mediapipe": "MediaPipe 3D",
+    "haar": "Haar (Zapasowy)",
+    "sim": "Symulacja",
+}
+
+
+def tracker_display_label(backend_id: str) -> str:
+    """Return a user-facing Polish label for a tracker backend identifier."""
+    key = (backend_id or "").strip().lower()
+    return _TRACKER_LABELS.get(key, backend_id or "Nieznany")
+
+
+def create_tracker(
+    backend: str = "mediapipe",
+    model_path: Optional[Union[str, Path]] = None,
+    allow_download: bool = False,
+) -> tuple[BaseTracker, str]:
+    """Instantiate the requested tracker backend with graceful fallback to ``HaarFaceTracker``.
+
+    Returns ``(tracker_instance, active_backend_id)`` where ``active_backend_id`` is
+    ``"mediapipe"`` or ``"haar"``.
+    """
+    requested = (backend or "mediapipe").strip().lower()
+    if requested == "mediapipe":
+        try:
+            tracker = MediaPipeLandmarkTracker(
+                model_path=model_path,
+                running_mode="video",
+                allow_download=allow_download,
+            )
+            return tracker, "mediapipe"
+        except Exception:
+            return HaarFaceTracker(), "haar"
+
+    return HaarFaceTracker(), "haar"
 
 
 @contextlib.contextmanager
 def _suppress_cv_probe_warnings() -> Iterator[None]:
     """Temporarily lower OpenCV log verbosity while probing camera indices."""
     cv_logging = getattr(getattr(cv2, "utils", None), "logging", None)
-    if cv_logging is not None and hasattr(cv_logging, "getLogLevel") and hasattr(cv_logging, "setLogLevel"):
+    if (
+        cv_logging is not None
+        and hasattr(cv_logging, "getLogLevel")
+        and hasattr(cv_logging, "setLogLevel")
+    ):
         prev_level = None
         try:
             prev_level = cv_logging.getLogLevel()
@@ -97,6 +140,96 @@ def _open_capture_device(
     return None
 
 
+def _build_synthetic_mesh_contours(
+    cx: float,
+    cy: float,
+    fw: float,
+    fh: float,
+    roll_deg: float,
+) -> list[list[Point2DF]]:
+    """Build lightweight synthetic face contours (oval, eyes, brows, nose, lips) for sim mode."""
+    rad = math.radians(float(roll_deg))
+    cos_r = math.cos(rad)
+    sin_r = math.sin(rad)
+
+    def _xform(dx: float, dy: float) -> Point2DF:
+        rx = dx * cos_r - dy * sin_r
+        ry = dx * sin_r + dy * cos_r
+        return (float(cx + rx), float(cy + ry))
+
+    # Face oval (28-point closed loop)
+    rx_oval = fw * 0.48
+    ry_oval = fh * 0.50
+    face_oval: list[Point2DF] = []
+    for i in range(29):
+        ang = (2.0 * math.pi * i) / 28.0
+        face_oval.append(_xform(math.cos(ang) * rx_oval, math.sin(ang) * ry_oval))
+
+    def _eye_loop(ex: float, ey: float) -> list[Point2DF]:
+        erx = fw * 0.13
+        ery = fh * 0.055
+        pts: list[Point2DF] = []
+        for i in range(13):
+            ang = (2.0 * math.pi * i) / 12.0
+            pts.append(_xform(ex + math.cos(ang) * erx, ey + math.sin(ang) * ery))
+        return pts
+
+    eye_y = -fh * 0.14
+    eye_dx = fw * 0.21
+    left_eye = _eye_loop(-eye_dx, eye_y)
+    right_eye = _eye_loop(eye_dx, eye_y)
+
+    # Eyebrows
+    brow_y = -fh * 0.24
+    left_brow = [
+        _xform(-fw * 0.35, brow_y + fh * 0.02),
+        _xform(-fw * 0.22, brow_y - fh * 0.02),
+        _xform(-fw * 0.09, brow_y + fh * 0.01),
+    ]
+    right_brow = [
+        _xform(fw * 0.09, brow_y + fh * 0.01),
+        _xform(fw * 0.22, brow_y - fh * 0.02),
+        _xform(fw * 0.35, brow_y + fh * 0.02),
+    ]
+
+    # Nose bridge & nostrils
+    nose_bridge = [
+        _xform(0.0, -fh * 0.15),
+        _xform(0.0, -fh * 0.04),
+        _xform(0.0, fh * 0.07),
+    ]
+    nose_base = [
+        _xform(-fw * 0.10, fh * 0.09),
+        _xform(0.0, fh * 0.11),
+        _xform(fw * 0.10, fh * 0.09),
+    ]
+
+    # Lips outer closed contour
+    mouth_y = fh * 0.23
+    lips = [
+        _xform(-fw * 0.18, mouth_y),
+        _xform(-fw * 0.07, mouth_y - fh * 0.035),
+        _xform(0.0, mouth_y - fh * 0.02),
+        _xform(fw * 0.07, mouth_y - fh * 0.035),
+        _xform(fw * 0.18, mouth_y),
+        _xform(fw * 0.08, mouth_y + fh * 0.045),
+        _xform(0.0, mouth_y + fh * 0.055),
+        _xform(-fw * 0.08, mouth_y + fh * 0.045),
+        _xform(-fw * 0.18, mouth_y),
+    ]
+
+    return [
+        face_oval,
+        left_eye,
+        right_eye,
+        left_brow,
+        right_brow,
+        nose_bridge,
+        nose_base,
+        lips,
+    ]
+
+
 class CameraWorker(QThread):
     """Background worker thread owning camera capture and 6DoF pose processing.
 
@@ -112,12 +245,16 @@ class CameraWorker(QThread):
         recenter_applied(dict):
             Emits the newly computed raw-pose ``recenter_offsets`` dictionary so
             the UI layer can persist it in ``AppSettings.calibration``.
+        tracker_changed(str, str):
+            Emits ``(backend_id, display_label)`` whenever the active tracking
+            engine initializes or switches (e.g. ``("mediapipe", "MediaPipe 3D")``).
     """
 
     frame_ready = Signal(QImage, object, object)
     cameras_enumerated = Signal(list)
     camera_status = Signal(str, bool)
     recenter_applied = Signal(dict)
+    tracker_changed = Signal(str, str)
 
     _DEFAULT_SIM_WIDTH: int = 640
     _DEFAULT_SIM_HEIGHT: int = 480
@@ -131,6 +268,8 @@ class CameraWorker(QThread):
         video_path: Optional[str] = None,
         sim_mode: bool = False,
         max_probe_cameras: int = 4,
+        model_path: Optional[Union[str, Path]] = None,
+        allow_model_download: bool = False,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -147,9 +286,23 @@ class CameraWorker(QThread):
             base_settings.to_dict(), mechanics=self._mechanics
         )
 
-        self._tracker: BaseTracker = (
-            tracker if tracker is not None else HaarFaceTracker()
+        self._model_path: Optional[Union[str, Path]] = model_path
+        self._allow_model_download: bool = bool(allow_model_download)
+        self._tracker: Optional[BaseTracker] = tracker
+        self._desired_tracker_backend: str = (
+            getattr(tracker, "name", self._settings.tracker_backend)
+            if tracker is not None
+            else self._settings.tracker_backend
         )
+        self._tracker_backend_id: str = (
+            getattr(tracker, "name", "custom")
+            if tracker is not None
+            else self._settings.tracker_backend
+        )
+        self._active_tracker_backend: str = (
+            "sim" if sim_mode else self._tracker_backend_id
+        )
+
         self._filter_bank: PoseFilterBank = PoseFilterBank(
             mechanics=self._mechanics,
             smoothing=self._settings.smoothing,
@@ -170,6 +323,7 @@ class CameraWorker(QThread):
         self._pending_sim_mode: Optional[bool] = None
         self._pending_video_path_set: bool = False
         self._pending_video_path: Optional[str] = None
+        self._pending_tracker_backend: Optional[str] = None
         self._settings_dirty: bool = False
 
         # Worker-thread-only state (never touched directly by GUI thread after start)
@@ -184,6 +338,7 @@ class CameraWorker(QThread):
         self._sim_angle: float = 0.0
         self._prev_face_detected: bool = False
         self._last_raw_pose: Pose6DoF = Pose6DoF()
+        self._last_mount_pose: Pose6DoF = Pose6DoF()
         self._recenter_offsets: dict[str, float] = dict(
             self._settings.calibration.recenter_offsets
         )
@@ -214,6 +369,12 @@ class CameraWorker(QThread):
         with QMutexLocker(self._mutex):
             self._pending_camera_index = max(0, int(index))
 
+    def request_tracker_switch(self, backend: str) -> None:
+        """Queue switching the active tracker backend (``'mediapipe'`` or ``'haar'``)."""
+        clean = (backend or "mediapipe").strip().lower()
+        with QMutexLocker(self._mutex):
+            self._pending_tracker_backend = clean
+
     def request_enumerate_cameras(self, max_index: Optional[int] = None) -> None:
         """Queue camera device enumeration on the worker thread."""
         with QMutexLocker(self._mutex):
@@ -222,7 +383,7 @@ class CameraWorker(QThread):
                 self._pending_enumerate_max = max(1, int(max_index))
 
     def request_recenter(self) -> None:
-        """Queue a zero-drift recenter based on the worker's latest raw pose."""
+        """Queue a zero-drift recenter based on the worker's latest raw/mounted pose."""
         with QMutexLocker(self._mutex):
             self._pending_recenter = True
 
@@ -278,9 +439,70 @@ class CameraWorker(QThread):
         with QMutexLocker(self._mutex):
             return dict(self._recenter_offsets)
 
+    def get_active_tracker_backend(self) -> str:
+        """Return a thread-safe snapshot of the currently active tracker backend id."""
+        with QMutexLocker(self._mutex):
+            return str(self._active_tracker_backend)
+
     # ------------------------------------------------------------------
-    # Worker-thread-only capture & command helpers
+    # Worker-thread-only tracker, capture & command helpers
     # ------------------------------------------------------------------
+
+    def _close_tracker(self) -> None:
+        if self._tracker is not None:
+            try:
+                self._tracker.close()
+            except Exception:
+                pass
+            self._tracker = None
+
+    def _ensure_tracker(self, emit_signal: bool = True) -> BaseTracker:
+        if self._tracker is not None:
+            with QMutexLocker(self._mutex):
+                prev_active = self._active_tracker_backend
+                self._active_tracker_backend = self._tracker_backend_id
+            if emit_signal and prev_active != self._tracker_backend_id:
+                self.tracker_changed.emit(
+                    self._tracker_backend_id,
+                    tracker_display_label(self._tracker_backend_id),
+                )
+            return self._tracker
+        tracker, active_id = create_tracker(
+            backend=self._desired_tracker_backend,
+            model_path=self._model_path,
+            allow_download=self._allow_model_download,
+        )
+        self._tracker = tracker
+        self._tracker_backend_id = active_id
+        with QMutexLocker(self._mutex):
+            self._active_tracker_backend = active_id
+        if emit_signal:
+            self.tracker_changed.emit(active_id, tracker_display_label(active_id))
+        return tracker
+
+    def _switch_tracker(self, backend: str) -> None:
+        requested = (backend or "mediapipe").strip().lower()
+        self._desired_tracker_backend = requested
+        self._close_tracker()
+        tracker, active_id = create_tracker(
+            backend=requested,
+            model_path=self._model_path,
+            allow_download=self._allow_model_download,
+        )
+        self._tracker = tracker
+        self._tracker_backend_id = active_id
+        self._filter_bank.reset()
+        self._prev_face_detected = False
+        with QMutexLocker(self._mutex):
+            self._active_tracker_backend = active_id
+        self.tracker_changed.emit(active_id, tracker_display_label(active_id))
+
+    def _reset_tracker_state(self) -> None:
+        if self._tracker is not None:
+            try:
+                self._tracker.reset()
+            except Exception:
+                pass
 
     def _release_capture(self) -> None:
         if self._cap is not None:
@@ -296,7 +518,8 @@ class CameraWorker(QThread):
         self._release_capture()
         self._camera_index = max(0, int(index))
         self._source_mode = "camera"
-        self._tracker.reset()
+        self._ensure_tracker(emit_signal=True)
+        self._reset_tracker_state()
         self._filter_bank.reset()
         self._prev_face_detected = False
 
@@ -329,7 +552,8 @@ class CameraWorker(QThread):
         self._release_capture()
         self._video_path = str(video_path)
         self._source_mode = "video"
-        self._tracker.reset()
+        self._ensure_tracker(emit_signal=True)
+        self._reset_tracker_state()
         self._filter_bank.reset()
         self._prev_face_detected = False
 
@@ -364,9 +588,12 @@ class CameraWorker(QThread):
         self._sim_mode = True
         self._source_mode = "sim"
         self._is_connected = True
-        self._tracker.reset()
+        self._reset_tracker_state()
         self._filter_bank.reset()
         self._prev_face_detected = False
+        with QMutexLocker(self._mutex):
+            self._active_tracker_backend = "sim"
+        self.tracker_changed.emit("sim", tracker_display_label("sim"))
         self.camera_status.emit(
             f"Tryb symulacji ({self._DEFAULT_SIM_WIDTH}x{self._DEFAULT_SIM_HEIGHT})",
             True,
@@ -427,6 +654,9 @@ class CameraWorker(QThread):
             pending_camera_index = self._pending_camera_index
             self._pending_camera_index = None
 
+            pending_tracker_backend = self._pending_tracker_backend
+            self._pending_tracker_backend = None
+
             pending_enumerate = self._pending_enumerate
             enumerate_max = self._pending_enumerate_max
             self._pending_enumerate = False
@@ -465,6 +695,9 @@ class CameraWorker(QThread):
                 except Exception:
                     pass
                 self._applied_cam_fps = target_cam_fps
+
+        if pending_tracker_backend is not None:
+            self._switch_tracker(pending_tracker_backend)
 
         if pending_video_path_set:
             if pending_video_path:
@@ -527,8 +760,8 @@ class CameraWorker(QThread):
             self.recenter_applied.emit(new_offsets)
 
         if pending_recenter:
-            if self._last_raw_pose.face_detected:
-                new_offsets = compute_recenter_offsets(self._last_raw_pose)
+            if self._last_mount_pose.face_detected:
+                new_offsets = compute_recenter_offsets(self._last_mount_pose)
                 with QMutexLocker(self._mutex):
                     self._recenter_offsets = dict(new_offsets)
                 self._filter_bank.reset()
@@ -543,7 +776,8 @@ class CameraWorker(QThread):
     # ------------------------------------------------------------------
 
     def _generate_sim_frame(self, dt: float) -> tuple[np.ndarray, Pose6DoF]:
-        """Generate a synthetic BGR preview frame and 6DoF pose in unified coords."""
+        """Generate a synthetic BGR preview frame and 3D-metadata pose in unified coords."""
+        t_start = time.perf_counter()
         w, h = self._DEFAULT_SIM_WIDTH, self._DEFAULT_SIM_HEIGHT
         frame = np.empty((h, w, 3), dtype=np.uint8)
         frame[:] = (22, 19, 18)  # BGR -> RGB (18, 19, 22)
@@ -572,13 +806,20 @@ class CameraWorker(QThread):
         lx, ly = fx + int(fw * 0.16), fy + int(fh * 0.24)
         rx, ry = fx + int(fw * 0.56), ly
 
-        px_off = int(max(-1.0, min(1.0, gaze_x / 45.0)) * (ew * 0.25))
-        py_off = int(max(-1.0, min(1.0, gaze_y / 35.0)) * (eh * 0.25))
-        left_pupil = (lx + ew // 2 + px_off, ly + eh // 2 + py_off)
-        right_pupil = (rx + ew // 2 + px_off, ry + eh // 2 + py_off)
+        ratio_x = max(-1.0, min(1.0, gaze_x / 45.0))
+        ratio_y = max(-1.0, min(1.0, gaze_y / 35.0))
+        px_off = ratio_x * (ew * 0.25)
+        py_off = ratio_y * (eh * 0.25)
 
-        # Subtle synthetic silhouette background (tracking overlays are drawn by UI)
-        cv2.ellipse(frame, (cx, cy), (76, 102), int(roll), 0, 360, (68, 56, 92), 2)
+        left_iris_center: Point2DF = (float(lx + ew * 0.5 + px_off), float(ly + eh * 0.5 + py_off))
+        right_iris_center: Point2DF = (float(rx + ew * 0.5 + px_off), float(ry + eh * 0.5 + py_off))
+        left_pupil = (int(round(left_iris_center[0])), int(round(left_iris_center[1])))
+        right_pupil = (int(round(right_iris_center[0])), int(round(right_iris_center[1])))
+
+        mesh_contours = _build_synthetic_mesh_contours(
+            float(cx), float(cy), float(fw), float(fh), roll
+        )
+
         cv2.putText(
             frame,
             "TRYB SYMULACJI (TEST)",
@@ -590,6 +831,7 @@ class CameraWorker(QThread):
             cv2.LINE_AA,
         )
 
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         raw_pose = Pose6DoF(
             x=float(x_cm),
             y=float(y_cm),
@@ -607,6 +849,15 @@ class CameraWorker(QThread):
             left_pupil=left_pupil,
             right_pupil=right_pupil,
             landmarks=None,
+            left_iris_center=left_iris_center,
+            right_iris_center=right_iris_center,
+            left_eye_ratio=(float(ratio_x), float(ratio_y)),
+            right_eye_ratio=(float(ratio_x), float(ratio_y)),
+            is_blinking=False,
+            head_pose_source="sim",
+            tracker_name="sim",
+            mesh_contours=mesh_contours,
+            processing_ms=float(elapsed_ms),
         )
         return frame, raw_pose
 
@@ -635,7 +886,11 @@ class CameraWorker(QThread):
             1,
             cv2.LINE_AA,
         )
-        return frame, Pose6DoF(face_detected=False, confidence=0.0)
+        return frame, Pose6DoF(
+            face_detected=False,
+            confidence=0.0,
+            tracker_name=self._active_tracker_backend,
+        )
 
     def _acquire_frame(
         self,
@@ -664,7 +919,8 @@ class CameraWorker(QThread):
                 self._read_failures = 0
                 if settings_snap.mirror:
                     frame = cv2.flip(frame, 1)
-                raw_pose = self._tracker.process(frame)
+                tracker = self._ensure_tracker(emit_signal=True)
+                raw_pose = tracker.process(frame)
                 return frame, raw_pose
 
             self._read_failures += 1
@@ -725,25 +981,30 @@ class CameraWorker(QThread):
                 frame_bgr, raw_pose = acquired
                 self._last_raw_pose = raw_pose.copy()
 
-                # Pipeline: raw_pose -> recenter -> curves (mechanics limits) -> 1-Euro filter bank
+                # Pipeline: raw_pose -> mount compensation -> recenter -> curves -> 1-Euro filter bank
                 if raw_pose.face_detected:
                     if not self._prev_face_detected:
                         self._filter_bank.reset()
                     self._prev_face_detected = True
 
+                    mount_pose = apply_camera_mount_compensation(
+                        raw_pose,
+                        camera_position=settings_snap.camera_position,
+                        camera_tilt_deg=settings_snap.camera_tilt_deg,
+                    )
+                    self._last_mount_pose = mount_pose.copy()
+
                     with QMutexLocker(self._mutex):
                         offsets_snap = dict(self._recenter_offsets)
 
-                    recentered = apply_recenter_offsets(raw_pose, offsets_snap)
-                    if settings_snap.camera_tilt_deg != 0.0:
-                        recentered.pitch += float(settings_snap.camera_tilt_deg)
-
+                    recentered = apply_recenter_offsets(mount_pose, offsets_snap)
                     curved = apply_pose_curves(
                         recentered, settings_snap, self._mechanics
                     )
                     filtered_pose = self._filter_bank.filter_pose(loop_start, curved)
                 else:
                     self._prev_face_detected = False
+                    self._last_mount_pose = raw_pose.copy()
                     filtered_pose = raw_pose.copy()
 
                 # Convert BGR frame to owned RGB QImage for safe cross-thread delivery
@@ -768,9 +1029,6 @@ class CameraWorker(QThread):
                     time.sleep(sleep_sec)
         finally:
             self._release_capture()
-            try:
-                self._tracker.close()
-            except Exception:
-                pass
+            self._close_tracker()
             with QMutexLocker(self._mutex):
                 self._running = False

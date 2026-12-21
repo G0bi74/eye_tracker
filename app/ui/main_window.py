@@ -1,8 +1,9 @@
 """Main Beam Eye Tracker PySide6 application window.
 
 Preserves the dark Polish UI theme and tab architecture while routing all
-camera access through ``CameraWorker``, persisting ``AppSettings`` via
-``SettingsStore``, and fixing all Etap 1 P0 defects.
+camera and tracker access through ``CameraWorker``, persisting ``AppSettings``
+via ``SettingsStore``, and exposing Etap 2 3D tracking, mount compensation,
+5/9-point calibration, and multi-monitor selection controls.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -23,6 +25,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -31,11 +35,19 @@ from PySide6.QtWidgets import (
 )
 
 from app.config.mechanics_loader import MechanicsConfig, load_mechanics
-from app.config.settings_store import AppSettings, SettingsStore
+from app.config.settings_store import (
+    VALID_TRACKER_BACKENDS,
+    AppSettings,
+    SettingsStore,
+)
 from app.core.models import CalibrationProfile, Pose6DoF
 from app.outputs.opentrack_udp import OpenTrackBroadcaster
-from app.tracking.camera_worker import CameraWorker
-from app.ui.calibration_wizard import CalibrationWizard, calibration_quality_label
+from app.tracking.camera_worker import CameraWorker, tracker_display_label
+from app.ui.calibration_wizard import (
+    CalibrationWizard,
+    calibration_model_label,
+    calibration_quality_label,
+)
 from app.ui.gaze_overlay import GazeOverlayWindow
 from app.ui.widgets import HeadOrientationGizmo, VideoPreviewWidget
 
@@ -49,6 +61,7 @@ class BeamEyeTrackerApp(QMainWindow):
         video_path: Optional[str] = None,
         sim_mode: bool = False,
         settings_path: Optional[str] = None,
+        tracker_backend: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.screenshot_path: Optional[str] = screenshot_path
@@ -69,6 +82,12 @@ class BeamEyeTrackerApp(QMainWindow):
             mechanics=self.mechanics,
         )
         self.settings: AppSettings = self.settings_store.load()
+
+        # Optional CLI --tracker override
+        if tracker_backend is not None:
+            cleaned_backend = str(tracker_backend).strip().lower()
+            if cleaned_backend in VALID_TRACKER_BACKENDS:
+                self.settings.tracker_backend = cleaned_backend
 
         # Core Services (no cv2.VideoCapture on GUI thread!)
         self.broadcaster: OpenTrackBroadcaster = OpenTrackBroadcaster(
@@ -91,12 +110,20 @@ class BeamEyeTrackerApp(QMainWindow):
         self.is_tracking_paused: bool = False
         self.current_raw_pose: Pose6DoF = Pose6DoF()
         self.current_pose: Pose6DoF = Pose6DoF()
+        self.active_tracker_backend: str = (
+            "sim" if self.force_sim_mode else self.settings.tracker_backend
+        )
+        self.active_tracker_label: str = tracker_display_label(
+            self.active_tracker_backend
+        )
+        self.last_processing_ms: float = 0.0
         self._screenshot_timer: Optional[QTimer] = None
 
         self.apply_theme()
         self.init_ui()
         self.setup_hotkeys()
         self._sync_calibration_badges()
+        self._refresh_tracker_badge()
 
         # Sync gaze overlay appearance and startup visibility (hidden in headless --screenshot mode)
         self.gaze_overlay.apply_settings(
@@ -109,6 +136,7 @@ class BeamEyeTrackerApp(QMainWindow):
         self.camera_worker.camera_status.connect(self.on_camera_status)
         self.camera_worker.cameras_enumerated.connect(self.on_cameras_enumerated)
         self.camera_worker.recenter_applied.connect(self.on_recenter_applied)
+        self.camera_worker.tracker_changed.connect(self.on_tracker_changed)
         self.camera_worker.start()
 
         # Enumerate physical cameras on worker thread (skip in --sim / --video mode)
@@ -231,6 +259,23 @@ class BeamEyeTrackerApp(QMainWindow):
                 background-color: #785ae6;
                 border-color: #785ae6;
             }
+            QScrollArea {
+                background-color: transparent;
+                border: none;
+            }
+            QScrollBar:vertical {
+                background: #16171b;
+                width: 8px;
+                border-radius: 4px;
+            }
+            QScrollBar::handle:vertical {
+                background: #3f3f46;
+                min-height: 24px;
+                border-radius: 4px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
             """
         )
 
@@ -256,6 +301,14 @@ class BeamEyeTrackerApp(QMainWindow):
         top_bar.addWidget(sub_label)
 
         top_bar.addStretch()
+
+        # Active tracking engine + latency badge
+        self.badge_tracker = QLabel()
+        self.badge_tracker.setStyleSheet(
+            "background-color: #1e1b4b; color: #c4b5fd; padding: 4px 10px; "
+            "border-radius: 4px; font-weight: bold; font-size: 11px;"
+        )
+        top_bar.addWidget(self.badge_tracker)
 
         # Telemetry & Status Badges (FPS synced with AppSettings.fps)
         self.badge_fps = QLabel(f"FPS: {self.settings.fps}")
@@ -293,21 +346,19 @@ class BeamEyeTrackerApp(QMainWindow):
 
         preview_box = QVBoxLayout()
         self.video_preview = VideoPreviewWidget()
+        self.video_preview.draw_mesh = self.settings.show_mesh
+        self.video_preview.draw_gaze_ray = self.settings.show_gaze_ray
         preview_box.addWidget(self.video_preview, 1)
 
         chk_box = QHBoxLayout()
         self.chk_mesh = QCheckBox("Rysuj Siatkę Twarzy (Mesh)")
-        self.chk_mesh.setChecked(True)
-        self.chk_mesh.toggled.connect(
-            lambda v: setattr(self.video_preview, "draw_mesh", v)
-        )
+        self.chk_mesh.setChecked(self.settings.show_mesh)
+        self.chk_mesh.toggled.connect(self.on_show_mesh_toggled)
         chk_box.addWidget(self.chk_mesh)
 
         self.chk_gaze_ray = QCheckBox("Wektor Wzroku")
-        self.chk_gaze_ray.setChecked(True)
-        self.chk_gaze_ray.toggled.connect(
-            lambda v: setattr(self.video_preview, "draw_gaze_ray", v)
-        )
+        self.chk_gaze_ray.setChecked(self.settings.show_gaze_ray)
+        self.chk_gaze_ray.toggled.connect(self.on_show_gaze_ray_toggled)
         chk_box.addWidget(self.chk_gaze_ray)
         preview_box.addLayout(chk_box)
 
@@ -348,6 +399,12 @@ class BeamEyeTrackerApp(QMainWindow):
         self.lbl_cam_status.setStyleSheet("color: #a1a1aa; font-size: 12px;")
         status_bar.addWidget(self.lbl_cam_status)
 
+        self.lbl_engine_status = QLabel()
+        self.lbl_engine_status.setStyleSheet(
+            "color: #c4b5fd; font-size: 12px; padding-left: 14px;"
+        )
+        status_bar.addWidget(self.lbl_engine_status)
+
         status_bar.addStretch()
 
         self.lbl_udp_status = QLabel()
@@ -359,19 +416,93 @@ class BeamEyeTrackerApp(QMainWindow):
 
         root_layout.addLayout(status_bar)
 
+    # ---------------- Shared Screen Combo Helper ----------------
+
+    def _populate_screen_combo(self, combo: QComboBox) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        screens = QApplication.screens()
+        if screens:
+            for idx, scr in enumerate(screens):
+                geo = scr.geometry()
+                name = scr.name() or f"Monitor {idx + 1}"
+                combo.addItem(
+                    f"Ekran {idx + 1}: {name} ({geo.width()}x{geo.height()})", idx
+                )
+        else:
+            combo.addItem("Ekran 1 (Domyślny)", 0)
+
+        scr_idx = combo.findData(self.settings.overlay_screen_index)
+        if scr_idx >= 0:
+            combo.setCurrentIndex(scr_idx)
+        combo.blockSignals(False)
+
     # ---------------- Subtabs Implementations ----------------
 
     def create_tracker_subtab(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
-        layout.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        grp_engine = QGroupBox("Silnik Śledzenia 3D (6DoF & Tęczówki)")
+        eng_layout = QHBoxLayout(grp_engine)
+        eng_layout.setContentsMargins(10, 10, 10, 10)
+        eng_layout.setSpacing(8)
+
+        eng_layout.addWidget(QLabel("Backend AI:"))
+        self.cb_tracker_backend = QComboBox()
+        self.cb_tracker_backend.addItem("MediaPipe 3D (Zalecany)", "mediapipe")
+        self.cb_tracker_backend.addItem("Haar (Zapasowy)", "haar")
+        backend_idx = self.cb_tracker_backend.findData(self.settings.tracker_backend)
+        if backend_idx >= 0:
+            self.cb_tracker_backend.setCurrentIndex(backend_idx)
+        self.cb_tracker_backend.currentIndexChanged.connect(
+            self.on_tracker_backend_selected
+        )
+        eng_layout.addWidget(self.cb_tracker_backend, 1)
+        layout.addWidget(grp_engine)
 
         grp_calib = QGroupBox("Kalibracja Wzroku i Pozycji")
         calib_layout = QVBoxLayout(grp_calib)
+        calib_layout.setContentsMargins(10, 10, 10, 10)
+        calib_layout.setSpacing(8)
 
         self.lbl_calib_state = QLabel()
         self.lbl_calib_state.setWordWrap(True)
+        self.lbl_calib_state.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         calib_layout.addWidget(self.lbl_calib_state)
+
+        calib_grid = QGridLayout()
+        calib_grid.setHorizontalSpacing(8)
+        calib_grid.setVerticalSpacing(6)
+        calib_grid.setColumnStretch(1, 1)
+
+        calib_grid.addWidget(QLabel("Tryb:"), 0, 0)
+        self.cb_calib_points = QComboBox()
+        self.cb_calib_points.addItem("9 punktów (Wysoka precyzja)", 9)
+        self.cb_calib_points.addItem("5 punktów (Szybka)", 5)
+        pts_idx = self.cb_calib_points.findData(self.settings.calibration_points)
+        if pts_idx >= 0:
+            self.cb_calib_points.setCurrentIndex(pts_idx)
+        self.cb_calib_points.currentIndexChanged.connect(
+            self.on_calibration_points_changed
+        )
+        calib_grid.addWidget(self.cb_calib_points, 0, 1)
+
+        calib_grid.addWidget(QLabel("Monitor:"), 1, 0)
+        self.cb_calib_screen = QComboBox()
+        self._populate_screen_combo(self.cb_calib_screen)
+        self.cb_calib_screen.currentIndexChanged.connect(
+            self.on_calib_screen_changed
+        )
+        calib_grid.addWidget(self.cb_calib_screen, 1, 1)
+        calib_layout.addLayout(calib_grid)
 
         self.btn_start_calib = QPushButton("Rozpocznij Kalibrację Pełnoekranową")
         self.btn_start_calib.setObjectName("PrimaryBtn")
@@ -382,6 +513,7 @@ class BeamEyeTrackerApp(QMainWindow):
 
         grp_gizmo = QGroupBox("Orientacja Głowy (6DoF Live)")
         gizmo_layout = QHBoxLayout(grp_gizmo)
+        gizmo_layout.setContentsMargins(10, 10, 10, 10)
 
         self.gizmo = HeadOrientationGizmo()
         gizmo_layout.addWidget(self.gizmo)
@@ -397,7 +529,9 @@ class BeamEyeTrackerApp(QMainWindow):
 
         layout.addWidget(grp_gizmo)
         layout.addStretch()
-        return w
+
+        scroll.setWidget(content)
+        return scroll
 
     def create_camera_subtab(self) -> QWidget:
         w = QWidget()
@@ -412,7 +546,9 @@ class BeamEyeTrackerApp(QMainWindow):
         if self.force_sim_mode:
             self.cb_cameras.addItem("Tryb symulacji (--sim)", -1)
         elif self.video_path:
-            self.cb_cameras.addItem(f"Plik wideo: {os.path.basename(self.video_path)}", -1)
+            self.cb_cameras.addItem(
+                f"Plik wideo: {os.path.basename(self.video_path)}", -1
+            )
         else:
             self.cb_cameras.addItem("Wyszukiwanie kamer...", -1)
         self.cb_cameras.currentIndexChanged.connect(self.on_camera_selected)
@@ -436,8 +572,10 @@ class BeamEyeTrackerApp(QMainWindow):
 
         g_layout.addWidget(QLabel("Pozycja Kamery:"))
         self.cb_cam_pos = QComboBox()
-        self.cb_cam_pos.addItem("Na górze monitora (Top)", "top")
-        self.cb_cam_pos.addItem("Na dole monitora (Bottom)", "bottom")
+        self.cb_cam_pos.addItem("Na górze monitora (Góra / Top)", "top")
+        self.cb_cam_pos.addItem("Na dole monitora (Dół / Bottom)", "bottom")
+        self.cb_cam_pos.addItem("Po lewej stronie (Lewa / Left)", "left")
+        self.cb_cam_pos.addItem("Po prawej stronie (Prawa / Right)", "right")
         pos_idx = self.cb_cam_pos.findData(self.settings.camera_position)
         if pos_idx >= 0:
             self.cb_cam_pos.setCurrentIndex(pos_idx)
@@ -681,19 +819,7 @@ class BeamEyeTrackerApp(QMainWindow):
 
         g_layout.addWidget(QLabel("Monitor dla nakładki i kalibracji:"))
         self.cb_overlay_screen = QComboBox()
-        screens = QApplication.screens()
-        if screens:
-            for idx, scr in enumerate(screens):
-                geo = scr.geometry()
-                name = scr.name() or f"Monitor {idx + 1}"
-                self.cb_overlay_screen.addItem(
-                    f"Ekran {idx + 1}: {name} ({geo.width()}x{geo.height()})", idx
-                )
-        else:
-            self.cb_overlay_screen.addItem("Ekran 1 (Domyślny)", 0)
-        scr_idx = self.cb_overlay_screen.findData(self.settings.overlay_screen_index)
-        if scr_idx >= 0:
-            self.cb_overlay_screen.setCurrentIndex(scr_idx)
+        self._populate_screen_combo(self.cb_overlay_screen)
         self.cb_overlay_screen.currentIndexChanged.connect(
             self.on_overlay_screen_changed
         )
@@ -762,12 +888,35 @@ class BeamEyeTrackerApp(QMainWindow):
         )
         self._save_settings()
 
+    def _refresh_tracker_badge(self) -> None:
+        ms_txt = f"{self.last_processing_ms:.1f} ms"
+        self.badge_tracker.setText(f"Silnik: {self.active_tracker_label} | {ms_txt}")
+        self.lbl_engine_status.setText(
+            f"Silnik: {self.active_tracker_label} ({ms_txt}/klatkę)"
+        )
+
+    def _sync_screen_selectors(self, applied_idx: int) -> None:
+        for combo in (self.cb_calib_screen, self.cb_overlay_screen):
+            idx = combo.findData(applied_idx)
+            if idx >= 0 and combo.currentIndex() != idx:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+
+    def _apply_target_screen(self, screen_index: int) -> None:
+        applied_idx = self.gaze_overlay.set_screen_index(screen_index)
+        self.settings.overlay_screen_index = applied_idx
+        self._sync_screen_selectors(applied_idx)
+        self._save_settings()
+
     def _sync_calibration_badges(self) -> None:
         prof = self.settings.calibration
         if prof.calibrated:
             quality_text, quality_color = calibration_quality_label(prof)
+            mode_txt = "9 pkt" if prof.calibration_mode == "9pt" else "5 pkt"
+            model_txt = calibration_model_label(prof.model_type)
             self.badge_calib.setText(
-                f"● SKALIBROWANO (RMSE {prof.rmse_deg:.2f}°)"
+                f"● SKALIBROWANO ({mode_txt}, RMSE {prof.rmse_deg:.2f}°)"
             )
             self.badge_calib.setStyleSheet(
                 f"background-color: #064e3b; color: {quality_color}; "
@@ -777,7 +926,7 @@ class BeamEyeTrackerApp(QMainWindow):
                 f"<b>Stan:</b> <span style='color: {quality_color};'>"
                 f"Skalibrowano ({quality_text}, RMSE: {prof.rmse_deg:.2f}°)</span><br>"
                 f"<span style='color: #a1a1aa; font-size: 12px;'>"
-                f"Aktywny profil z {prof.point_count} punktów kalibracyjnych "
+                f"Tryb: {mode_txt} ({prof.point_count} pkt) | {model_txt} "
                 f"(błąd ekranu: {prof.rmse_norm * 100.0:.1f}%).</span>"
             )
             self.btn_start_calib.setText("Wykonaj Ponowną Kalibrację")
@@ -790,7 +939,7 @@ class BeamEyeTrackerApp(QMainWindow):
             self.lbl_calib_state.setText(
                 "<b>Stan:</b> Nieskalibrowano<br>"
                 "<span style='color: #a1a1aa; font-size: 12px;'>"
-                "Dopasuj kamerę i przeprowadź pełnoekranowy 5-punktowy test wzroku, "
+                "Dopasuj kamerę i przeprowadź pełnoekranowy test wzroku (5 lub 9 pkt), "
                 "aby uzyskać pełną precyzję.</span>"
             )
             self.btn_start_calib.setText("Rozpocznij Kalibrację Pełnoekranową")
@@ -816,6 +965,48 @@ class BeamEyeTrackerApp(QMainWindow):
         QShortcut(QKeySequence("F12"), self, self.recenter_tracking)
         QShortcut(QKeySequence("F11"), self, self.toggle_pause)
         QShortcut(QKeySequence("F10"), self, self.toggle_overlay)
+
+    def on_show_mesh_toggled(self, checked: bool) -> None:
+        self.video_preview.draw_mesh = bool(checked)
+        self.settings.show_mesh = bool(checked)
+        self.video_preview.update()
+        self._save_settings()
+
+    def on_show_gaze_ray_toggled(self, checked: bool) -> None:
+        self.video_preview.draw_gaze_ray = bool(checked)
+        self.settings.show_gaze_ray = bool(checked)
+        self.video_preview.update()
+        self._save_settings()
+
+    def on_tracker_backend_selected(self, index: int) -> None:
+        backend = self.cb_tracker_backend.currentData()
+        if isinstance(backend, str) and backend in VALID_TRACKER_BACKENDS:
+            self.settings.tracker_backend = backend
+            self.camera_worker.request_tracker_switch(backend)
+            self._save_settings()
+
+    @Slot(str, str)
+    def on_tracker_changed(self, backend_id: str, display_label: str) -> None:
+        self.active_tracker_backend = backend_id
+        self.active_tracker_label = display_label
+        if backend_id in VALID_TRACKER_BACKENDS:
+            idx = self.cb_tracker_backend.findData(backend_id)
+            if idx >= 0 and self.cb_tracker_backend.currentIndex() != idx:
+                self.cb_tracker_backend.blockSignals(True)
+                self.cb_tracker_backend.setCurrentIndex(idx)
+                self.cb_tracker_backend.blockSignals(False)
+        self._refresh_tracker_badge()
+
+    def on_calibration_points_changed(self, index: int) -> None:
+        pts_data = self.cb_calib_points.currentData()
+        if pts_data is not None:
+            self.settings.calibration_points = 5 if int(pts_data) <= 5 else 9
+            self._save_settings()
+
+    def on_calib_screen_changed(self, index: int) -> None:
+        scr_data = self.cb_calib_screen.currentData()
+        scr_idx = int(scr_data) if scr_data is not None else 0
+        self._apply_target_screen(scr_idx)
 
     def request_camera_refresh(self) -> None:
         self.cb_cameras.blockSignals(True)
@@ -915,7 +1106,10 @@ class BeamEyeTrackerApp(QMainWindow):
         self._save_settings()
 
     def on_udp_endpoint_changed(self, *_args) -> None:
-        host = self.edit_udp_host.text().strip() or self.mechanics.opentrack_default_host
+        host = (
+            self.edit_udp_host.text().strip()
+            or self.mechanics.opentrack_default_host
+        )
         port = int(self.spin_udp_port.value())
         try:
             self.broadcaster.update_endpoint(host, port)
@@ -938,9 +1132,7 @@ class BeamEyeTrackerApp(QMainWindow):
     def on_overlay_screen_changed(self, index: int) -> None:
         scr_data = self.cb_overlay_screen.currentData()
         scr_idx = int(scr_data) if scr_data is not None else 0
-        applied_idx = self.gaze_overlay.set_screen_index(scr_idx)
-        self.settings.overlay_screen_index = applied_idx
-        self._save_settings()
+        self._apply_target_screen(scr_idx)
 
     def on_overlay_radius_changed(self, value: int) -> None:
         self.lbl_r.setText(f"{value} px")
@@ -999,11 +1191,17 @@ class BeamEyeTrackerApp(QMainWindow):
             camera_worker=self.camera_worker,
             screen_index=self.settings.overlay_screen_index,
             recenter_offsets=self.camera_worker.get_recenter_offsets(),
+            num_points=self.settings.calibration_points,
+            tracker_label=self.active_tracker_label,
         )
         dlg.calibration_completed.connect(self.on_calibration_done)
         dlg.exec()
 
-        if was_overlay_visible and self.settings.overlay_enabled and self.screenshot_path is None:
+        if (
+            was_overlay_visible
+            and self.settings.overlay_enabled
+            and self.screenshot_path is None
+        ):
             self.gaze_overlay.set_overlay_visible(True)
 
     @Slot(object)
@@ -1025,6 +1223,11 @@ class BeamEyeTrackerApp(QMainWindow):
 
         self.current_raw_pose = raw_pose
         self.current_pose = filtered_pose
+        self.last_processing_ms = float(raw_pose.processing_ms)
+        if raw_pose.tracker_name and raw_pose.tracker_name != self.active_tracker_backend:
+            self.active_tracker_backend = raw_pose.tracker_name
+            self.active_tracker_label = tracker_display_label(raw_pose.tracker_name)
+        self._refresh_tracker_badge()
 
         self.video_preview.update_frame(q_img, filtered_pose)
         self.gizmo.update_pose(

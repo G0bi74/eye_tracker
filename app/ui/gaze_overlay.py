@@ -1,8 +1,10 @@
 """Click-through translucent fullscreen desktop gaze overlay window.
 
 Uses ``apply_gaze_calibration()`` from ``app.core.calibration_math`` with the
-unified screen-space Y-down gaze convention (``+gaze_x`` right, ``+gaze_y`` down)
-and supports multi-monitor placement via ``screen_index``.
+unified screen-space Y-down gaze convention (``+gaze_x`` right, ``+gaze_y`` down),
+passes head ``yaw``/``pitch`` for head-compensated calibration models, freezes
+gaze position while blinking, and supports multi-monitor placement via
+``screen_index``.
 """
 
 from __future__ import annotations
@@ -79,7 +81,7 @@ class GazeOverlayWindow(QWidget):
     def set_calibration_profile(
         self, profile: Optional[CalibrationProfile]
     ) -> None:
-        """Update the affine calibration profile and reset screen-coord filters."""
+        """Update the calibration profile and reset screen-coord filters."""
         self.calibration_profile = (
             profile if profile is not None else CalibrationProfile()
         )
@@ -140,10 +142,14 @@ class GazeOverlayWindow(QWidget):
         gx: float,
         gy: float,
         profile: Optional[CalibrationProfile] = None,
+        yaw: float = 0.0,
+        pitch: float = 0.0,
     ) -> None:
         """Map gaze ``(gx, gy)`` via ``apply_gaze_calibration()`` and repaint."""
         prof = profile if profile is not None else self.calibration_profile
-        sx, sy = apply_gaze_calibration(gx, gy, prof, clamp=True)
+        sx, sy = apply_gaze_calibration(
+            gx, gy, prof, clamp=True, yaw=yaw, pitch=pitch
+        )
         self.set_normalized_gaze(sx, sy)
 
     def update_from_poses(
@@ -153,12 +159,12 @@ class GazeOverlayWindow(QWidget):
     ) -> None:
         """Update bubble position from raw (when calibrated) or filtered pose.
 
-        When calibrated, ``apply_gaze_calibration`` runs on ``raw_pose`` (matching
-        the domain fitted by ``CalibrationWizard``) and is smoothed with 1-Euro
-        filters. When uncalibrated, falls back to unified Y-down mapping on
-        ``filtered_pose``.
+        Freezes target position when face is lost or ``raw_pose.is_blinking`` is
+        True so blinking never causes spurious gaze jumps. When calibrated, passes
+        ``yaw`` and ``pitch`` from ``raw_pose`` to ``apply_gaze_calibration()``
+        and smooths screen coordinates with 1-Euro filters.
         """
-        if not raw_pose.face_detected:
+        if not raw_pose.face_detected or raw_pose.is_blinking:
             return
 
         if self.calibration_profile.calibrated:
@@ -167,6 +173,8 @@ class GazeOverlayWindow(QWidget):
                 raw_pose.gaze_y,
                 self.calibration_profile,
                 clamp=True,
+                yaw=raw_pose.yaw,
+                pitch=raw_pose.pitch,
             )
             now = time.monotonic()
             sx = self._sx_filter.filter(now, raw_sx)
@@ -178,6 +186,8 @@ class GazeOverlayWindow(QWidget):
                 filtered_pose.gaze_y,
                 None,
                 clamp=True,
+                yaw=filtered_pose.yaw,
+                pitch=filtered_pose.pitch,
             )
             self.set_normalized_gaze(sx, sy)
 

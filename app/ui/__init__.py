@@ -3,6 +3,7 @@
 from app.ui.calibration_wizard import (
     CalibrationWizard,
     GazeDotCanvas,
+    calibration_model_label,
     calibration_quality_label,
 )
 from app.ui.gaze_overlay import GazeOverlayWindow
@@ -16,5 +17,6 @@ __all__ = [
     "GazeOverlayWindow",
     "HeadOrientationGizmo",
     "VideoPreviewWidget",
+    "calibration_model_label",
     "calibration_quality_label",
 ]

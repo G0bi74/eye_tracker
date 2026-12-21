@@ -13,7 +13,9 @@ from app.config.mechanics_loader import MechanicsConfig
 from app.core.models import CalibrationProfile
 
 VALID_LOST_FACE_MODES: tuple[str, ...] = ("hold", "center")
-VALID_CAMERA_POSITIONS: tuple[str, ...] = ("top", "bottom")
+VALID_CAMERA_POSITIONS: tuple[str, ...] = ("top", "bottom", "left", "right")
+VALID_TRACKER_BACKENDS: tuple[str, ...] = ("mediapipe", "haar")
+VALID_CALIBRATION_POINTS: tuple[int, ...] = (5, 9)
 APP_CONFIG_DIR_NAME: str = "BeamEyeTrackerClone"
 SETTINGS_FILENAME: str = "settings.json"
 
@@ -38,6 +40,10 @@ class AppSettings:
     camera_tilt_deg: float = 0.0
 
     # Tracking & response curve settings
+    tracker_backend: str = "mediapipe"
+    calibration_points: int = 9
+    show_mesh: bool = True
+    show_gaze_ray: bool = True
     head_tracking_enabled: bool = True
     eye_tracking_enabled: bool = True
     head_sensitivity: float = 1.0
@@ -84,6 +90,10 @@ class AppSettings:
             "mirror": bool(self.mirror),
             "camera_position": str(self.camera_position),
             "camera_tilt_deg": float(self.camera_tilt_deg),
+            "tracker_backend": str(self.tracker_backend),
+            "calibration_points": int(self.calibration_points),
+            "show_mesh": bool(self.show_mesh),
+            "show_gaze_ray": bool(self.show_gaze_ray),
             "head_tracking_enabled": bool(self.head_tracking_enabled),
             "eye_tracking_enabled": bool(self.eye_tracking_enabled),
             "head_sensitivity": float(self.head_sensitivity),
@@ -138,6 +148,17 @@ class AppSettings:
         if lost_mode not in VALID_LOST_FACE_MODES:
             lost_mode = defaults.lost_face_mode
 
+        backend = str(data.get("tracker_backend", defaults.tracker_backend)).strip().lower()
+        if backend not in VALID_TRACKER_BACKENDS:
+            backend = defaults.tracker_backend
+
+        try:
+            cal_pts = int(data.get("calibration_points", defaults.calibration_points))
+        except (TypeError, ValueError):
+            cal_pts = defaults.calibration_points
+        if cal_pts not in VALID_CALIBRATION_POINTS:
+            cal_pts = defaults.calibration_points
+
         raw_rgb = data.get("overlay_color_rgb", defaults.overlay_color_rgb)
         if isinstance(raw_rgb, (list, tuple)) and len(raw_rgb) >= 3:
             try:
@@ -159,6 +180,10 @@ class AppSettings:
             mirror=_bool("mirror", defaults.mirror),
             camera_position=cam_pos,
             camera_tilt_deg=_float("camera_tilt_deg", defaults.camera_tilt_deg, -45.0, 45.0),
+            tracker_backend=backend,
+            calibration_points=cal_pts,
+            show_mesh=_bool("show_mesh", defaults.show_mesh),
+            show_gaze_ray=_bool("show_gaze_ray", defaults.show_gaze_ray),
             head_tracking_enabled=_bool("head_tracking_enabled", defaults.head_tracking_enabled),
             eye_tracking_enabled=_bool("eye_tracking_enabled", defaults.eye_tracking_enabled),
             head_sensitivity=_float("head_sensitivity", defaults.head_sensitivity, 0.1, 5.0),
