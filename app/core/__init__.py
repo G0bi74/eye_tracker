@@ -3,15 +3,22 @@
 from app.core.calibration_math import (
     CALIBRATION_TARGETS_5PT,
     CALIBRATION_TARGETS_9PT,
+    LOOCV_RIDGE_CANDIDATES,
     apply_gaze_calibration,
     apply_recenter_offsets,
     compute_recenter_offsets,
     fit_gaze_calibration,
     get_calibration_targets,
+    reject_outliers_mad,
     trim_saccade_samples,
 )
 from app.core.curves import apply_curve, apply_pose_curves
-from app.core.filters import OneEuroFilter, PoseFilterBank
+from app.core.filters import (
+    GazeFixationFilter,
+    OneEuroFilter,
+    PoseFilterBank,
+    create_gaze_screen_filter,
+)
 from app.core.head_pose_math import (
     CANONICAL_FACE_MODEL_3D,
     CORE_PNP_LANDMARK_IDS,
@@ -19,6 +26,7 @@ from app.core.head_pose_math import (
     apply_camera_mount_compensation,
     build_camera_matrix,
     compute_iris_gaze_features,
+    decompose_facial_matrix,
     euler_to_rotation_matrix,
     rotation_matrix_to_euler,
     solve_head_pose_pnp,
@@ -38,6 +46,8 @@ __all__ = [
     "CORE_PNP_LANDMARK_IDS",
     "CalibrationProfile",
     "EXTENDED_PNP_LANDMARK_IDS",
+    "GazeFixationFilter",
+    "LOOCV_RIDGE_CANDIDATES",
     "OneEuroFilter",
     "Pose6DoF",
     "PoseFilterBank",
@@ -52,9 +62,12 @@ __all__ = [
     "build_camera_matrix",
     "compute_iris_gaze_features",
     "compute_recenter_offsets",
+    "create_gaze_screen_filter",
+    "decompose_facial_matrix",
     "euler_to_rotation_matrix",
     "fit_gaze_calibration",
     "get_calibration_targets",
+    "reject_outliers_mad",
     "rotation_matrix_to_euler",
     "solve_head_pose_pnp",
     "trim_saccade_samples",

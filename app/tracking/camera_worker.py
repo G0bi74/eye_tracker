@@ -529,10 +529,19 @@ class CameraWorker(QThread):
         if cap is not None and cap.isOpened():
             self._cap = cap
             fps_clamped = max(5, int(target_fps))
-            try:
-                self._cap.set(cv2.CAP_PROP_FPS, float(fps_clamped))
-            except Exception:
-                pass
+            # Request HD 1280x720 MJPG + minimal capture buffer; cameras that do not
+            # support 720p/MJPG safely keep their native resolution and report it below.
+            for prop, val in (
+                (cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*"MJPG"))),
+                (cv2.CAP_PROP_FRAME_WIDTH, 1280.0),
+                (cv2.CAP_PROP_FRAME_HEIGHT, 720.0),
+                (cv2.CAP_PROP_FPS, float(fps_clamped)),
+                (cv2.CAP_PROP_BUFFERSIZE, 1.0),
+            ):
+                try:
+                    self._cap.set(prop, val)
+                except Exception:
+                    pass
             self._applied_cam_fps = fps_clamped
             w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
             h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
@@ -793,8 +802,12 @@ class CameraWorker(QThread):
         z_cm = 45.0 + math.sin(ang * 0.3) * 4.0
 
         # Unified screen-space Y-down gaze: +gaze_x right, +gaze_y down
-        gaze_x = yaw * 1.3
-        gaze_y = -pitch * 1.3
+        eye_gaze_x = yaw * 0.3
+        eye_gaze_y = -pitch * 0.3
+        gaze_x = yaw + eye_gaze_x
+        gaze_y = -pitch + eye_gaze_y
+        blend_gaze_x = max(-1.0, min(1.0, eye_gaze_x / 35.0))
+        blend_gaze_y = max(-1.0, min(1.0, eye_gaze_y / 25.0))
 
         cx = w // 2 + int(x_cm * 5.0)
         cy = h // 2 - int(y_cm * 5.0)
@@ -858,6 +871,10 @@ class CameraWorker(QThread):
             tracker_name="sim",
             mesh_contours=mesh_contours,
             processing_ms=float(elapsed_ms),
+            eye_gaze_x=float(eye_gaze_x),
+            eye_gaze_y=float(eye_gaze_y),
+            blend_gaze_x=float(blend_gaze_x),
+            blend_gaze_y=float(blend_gaze_y),
         )
         return frame, raw_pose
 

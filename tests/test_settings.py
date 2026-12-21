@@ -211,6 +211,51 @@ class TestSettingsStore(unittest.TestCase):
             self.assertEqual(sanitized.calibration.model_type, "affine")
             self.assertEqual(sanitized.calibration.calibration_mode, "5pt")
 
+    def test_etap25_eye_head_poly_standardized_calibration_roundtrip(self) -> None:
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap25_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            wx = [0.5, 0.18, 0.01, 0.04, -0.01, 0.09, 0.0, 0.005, 0.001, 0.002]
+            wy = [0.5, -0.01, 0.21, 0.0, -0.05, 0.01, 0.11, 0.0, 0.004, -0.001]
+            means = [0.0, 0.2, -0.1, 1.5, -0.8, 0.01, -0.02, 120.0, 80.0, -3.5]
+            stds = [1.0, 14.5, 11.2, 6.4, 4.8, 0.42, 0.38, 110.0, 75.0, 95.0]
+
+            cal = CalibrationProfile(
+                ax=0.012,
+                bx=0.0005,
+                cx=0.50,
+                ay=-0.0004,
+                by=0.018,
+                cy=0.50,
+                rmse_norm=0.021,
+                rmse_deg=0.95,
+                target_rmse_norm=0.011,
+                target_rmse_deg=0.49,
+                point_count=9,
+                calibrated=True,
+                model_type="eye_head_poly",
+                calibration_mode="9pt",
+                feature_weights_x=wx,
+                feature_weights_y=wy,
+                feature_means=means,
+                feature_stds=stds,
+            )
+
+            settings = AppSettings(calibration=cal)
+            store.save(settings)
+            loaded = store.load()
+
+            self.assertEqual(loaded.calibration.model_type, "eye_head_poly")
+            self.assertEqual(loaded.calibration.calibration_mode, "9pt")
+            self.assertEqual(loaded.calibration.feature_weights_x, wx)
+            self.assertEqual(loaded.calibration.feature_weights_y, wy)
+            self.assertEqual(loaded.calibration.feature_means, means)
+            self.assertEqual(loaded.calibration.feature_stds, stds)
+            self.assertAlmostEqual(loaded.calibration.target_rmse_norm, 0.011, places=9)
+            self.assertAlmostEqual(loaded.calibration.target_rmse_deg, 0.49, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

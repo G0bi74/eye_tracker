@@ -1,10 +1,15 @@
-"""Fullscreen 5- or 9-point gaze calibration wizard consuming raw tracking poses.
+"""Fullscreen 5- or 9-point gaze calibration wizard with two-phase capture.
 
-Collects per-target 4-tuple ``(gaze_x, gaze_y, yaw, pitch)`` samples while
-skipping frames with lost face or ``is_blinking=True``, fits a head-compensated
-regression model via ``app.core.calibration_math.fit_gaze_calibration()``,
-reports real RMSE metrics/mode/model/engine, and cleans up all timers and signal
-connections on exit.
+Per-target two-phase workflow:
+1. Settle phase (550 ms, amber ring): dot moves to the new target and the user's
+   eyes complete the saccade; NO samples are collected.
+2. Capture phase (1350 ms, violet/green ring): collects clean fixation samples
+   (6-tuples for MediaPipe 3D with separated eye/head/blendshape features, or
+   4-tuples for Haar/sim) while skipping lost-face and blinking frames.
+
+Fits a standardized LOOCV ridge model via ``fit_gaze_calibration()``, reports
+clear fit accuracy (%) separately from RMSE screen/angular error, and stops all
+instance timers / disconnects signals cleanly on exit.
 """
 
 from __future__ import annotations
@@ -53,21 +58,40 @@ _TARGET_POSITION_NAMES: dict[tuple[float, float], str] = {
 }
 
 _MODEL_LABELS: dict[str, str] = {
+    "eye_head_poly": "Wielomianowy 3D oko+głowa+blendshapes (eye_head_poly)",
+    "eye_head_linear": "Liniowy 3D oko+głowa+blendshapes (eye_head_linear)",
     "poly_head": "Wielomianowy z kompensacją głowy (poly_head)",
     "linear_head": "Liniowy z kompensacją głowy (linear_head)",
     "affine": "Afiniczny 2D (affine)",
 }
 
 
+def calibration_accuracy_pct(profile: CalibrationProfile) -> float:
+    """Return fit accuracy percentage ``[0.0..100.0]`` based on target (or sample) RMSE."""
+    if not profile.calibrated or profile.point_count <= 0:
+        return 0.0
+    err_norm = (
+        float(profile.target_rmse_norm)
+        if profile.target_rmse_norm > 0.0
+        else float(profile.rmse_norm)
+    )
+    return max(0.0, min(100.0, (1.0 - err_norm) * 100.0))
+
+
 def calibration_quality_label(profile: CalibrationProfile) -> tuple[str, str]:
-    """Return an honest Polish quality rating and hex color derived from ``rmse_deg``."""
+    """Return an honest Polish quality rating and hex color derived from measured RMSE."""
     if not profile.calibrated or profile.point_count <= 0:
         return ("Nieudana — brak próbek twarzy", "#ef4444")
-    if profile.rmse_deg <= 1.5:
+    err_deg = (
+        float(profile.target_rmse_deg)
+        if profile.target_rmse_deg > 0.0
+        else float(profile.rmse_deg)
+    )
+    if err_deg <= 1.5:
         return ("Doskonała", "#22c55e")
-    if profile.rmse_deg <= 3.0:
+    if err_deg <= 3.0:
         return ("Dobra", "#38bdf8")
-    if profile.rmse_deg <= 5.0:
+    if err_deg <= 5.0:
         return ("Umiarkowana", "#f59e0b")
     return ("Niska — zalecana powtórna kalibracja", "#ef4444")
 
@@ -89,7 +113,7 @@ def _build_labeled_targets(num_points: int) -> list[tuple[float, float, str]]:
 
 
 class GazeDotCanvas(QWidget):
-    """Fullscreen dark canvas drawing the pulsing gaze target and collection arc."""
+    """Fullscreen dark canvas drawing settle (amber) and capture (violet/green) phases."""
 
     def __init__(self, wizard: CalibrationWizard) -> None:
         super().__init__(wizard)
@@ -97,28 +121,34 @@ class GazeDotCanvas(QWidget):
         self.tx: float = 0.5
         self.ty: float = 0.5
         self.label: str = ""
+        self.phase: str = "settle"  # "settle" | "capture"
         self.progress: float = 0.0
-        self._target_started_at: float = 0.0
-        self._duration_sec: float = 1.6
+        self._phase_started_at: float = 0.0
+        self._duration_sec: float = 0.55
 
     def set_target(
         self,
         x: float,
         y: float,
         label: str,
-        duration_ms: int = 1600,
+        duration_ms: int = 550,
+        phase: str = "settle",
     ) -> None:
         self.tx = float(x)
         self.ty = float(y)
         self.label = str(label)
+        self.set_phase(phase=phase, duration_ms=duration_ms)
+
+    def set_phase(self, phase: str, duration_ms: int) -> None:
+        self.phase = "capture" if phase == "capture" else "settle"
         self.progress = 0.0
-        self._duration_sec = max(0.1, float(duration_ms) / 1000.0)
-        self._target_started_at = time.monotonic()
+        self._duration_sec = max(0.05, float(duration_ms) / 1000.0)
+        self._phase_started_at = time.monotonic()
         self.update()
 
     def update_progress(self) -> None:
-        if self._target_started_at > 0.0:
-            elapsed = time.monotonic() - self._target_started_at
+        if self._phase_started_at > 0.0:
+            elapsed = time.monotonic() - self._phase_started_at
             self.progress = max(0.0, min(1.0, elapsed / self._duration_sec))
         self.update()
 
@@ -136,44 +166,56 @@ class GazeDotCanvas(QWidget):
         r_outer = int(round(32 * pulse))
         r_inner = 8
 
-        # Target glow ring
-        painter.setPen(QPen(QColor(120, 90, 230, 240), 3))
-        painter.setBrush(QColor(120, 90, 230, 60))
-        painter.drawEllipse(QPoint(cx, cy), r_outer, r_outer)
+        if self.phase == "settle":
+            # Phase 1: Gaze settling — amber ring, no sample capture yet
+            painter.setPen(QPen(QColor(245, 158, 11, 240), 3))
+            painter.setBrush(QColor(245, 158, 11, 55))
+            painter.drawEllipse(QPoint(cx, cy), r_outer, r_outer)
 
-        # Progress circular arc tied to actual target dwell timer
-        span_angle = int(round(self.progress * 360 * 16))
-        painter.setPen(QPen(QColor(0, 230, 160), 5))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawArc(
-            cx - r_outer - 8,
-            cy - r_outer - 8,
-            (r_outer + 8) * 2,
-            (r_outer + 8) * 2,
-            90 * 16,
-            -span_angle,
-        )
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(254, 243, 199))
+            painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
 
-        # Inner bulls-eye dot
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(255, 255, 255))
-        painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
+            prompt = f"{self.label} — Skup wzrok na punkcie..."
+            prompt_color = QColor(251, 191, 36)
+        else:
+            # Phase 2: Fixation capture — violet target ring + smooth green progress arc
+            painter.setPen(QPen(QColor(120, 90, 230, 240), 3))
+            painter.setBrush(QColor(120, 90, 230, 60))
+            painter.drawEllipse(QPoint(cx, cy), r_outer, r_outer)
 
-        # Description text
-        painter.setPen(QColor(220, 220, 230))
+            span_angle = int(round(self.progress * 360 * 16))
+            painter.setPen(QPen(QColor(0, 230, 160), 5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawArc(
+                cx - r_outer - 8,
+                cy - r_outer - 8,
+                (r_outer + 8) * 2,
+                (r_outer + 8) * 2,
+                90 * 16,
+                -span_angle,
+            )
+
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawEllipse(QPoint(cx, cy), r_inner, r_inner)
+
+            prompt = f"{self.label} — Trzymaj wzrok nieruchomo (zbieranie próbek)..."
+            prompt_color = QColor(220, 220, 230)
+
+        painter.setPen(prompt_color)
         painter.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        painter.drawText(
-            QRect(0, h - 70, w, 35),
-            Qt.AlignCenter,
-            f"{self.label} — Skup wzrok na pulsującym celu...",
-        )
+        painter.drawText(QRect(0, h - 70, w, 35), Qt.AlignCenter, prompt)
         painter.end()
 
 
 class CalibrationWizard(QDialog):
-    """3-step fullscreen 5- or 9-point gaze calibration wizard using raw poses."""
+    """3-step fullscreen 5- or 9-point gaze calibration wizard with two-phase targets."""
 
     calibration_completed = Signal(object)  # emits CalibrationProfile
+
+    SETTLE_DURATION_MS: int = 550
+    CAPTURE_DURATION_MS: int = 1350
 
     def __init__(
         self,
@@ -186,7 +228,8 @@ class CalibrationWizard(QDialog):
     ) -> None:
         super().__init__(parent)
         self.num_points: int = 5 if int(num_points) <= 5 else 9
-        self.point_duration_ms: int = 1500 if self.num_points >= 9 else 1800
+        self.settle_duration_ms: int = self.SETTLE_DURATION_MS
+        self.capture_duration_ms: int = self.CAPTURE_DURATION_MS
         self.tracker_label: str = str(tracker_label).strip()
 
         self.setWindowTitle("Kreator Kalibracji - Beam Eye Tracker")
@@ -240,9 +283,11 @@ class CalibrationWizard(QDialog):
             else default_recenter_offsets()
         )
         self._observed_tracker_name: str = ""
+        self._use_6tuple_features: Optional[bool] = None
 
         self.current_step: int = 0
         self.current_point_idx: int = 0
+        self.point_phase: str = "settle"  # "settle" | "capture"
         self.hold_timer: int = 0
         self.pulse_phase: float = 0.0
         self.skipped_blink_frames: int = 0
@@ -254,10 +299,8 @@ class CalibrationWizard(QDialog):
         self.calibration_points: list[tuple[float, float, str]] = (
             _build_labeled_targets(self.num_points)
         )
-        # Per-target raw 4-tuple (gaze_x, gaze_y, yaw, pitch) sample buckets
-        self.target_samples: dict[
-            tuple[float, float], list[tuple[float, float, float, float]]
-        ] = {}
+        # Per-target raw sample buckets (6-tuples for MediaPipe, 4-tuples for Haar/sim)
+        self.target_samples: dict[tuple[float, float], list[tuple[float, ...]]] = {}
 
         self.init_ui()
 
@@ -267,7 +310,7 @@ class CalibrationWizard(QDialog):
         # Instance timers (stopped cleanly in _cleanup() on reject/close/accept)
         self.point_timer = QTimer(self)
         self.point_timer.setSingleShot(True)
-        self.point_timer.timeout.connect(self.on_point_finished)
+        self.point_timer.timeout.connect(self.on_phase_timer_finished)
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self.update_animation)
@@ -479,6 +522,9 @@ class CalibrationWizard(QDialog):
                 self.align_status.setStyleSheet("font-size: 16px; color: #f59e0b;")
 
         elif self.current_step == 1:
+            # Never collect samples during the initial saccade settle phase
+            if self.point_phase != "capture":
+                return
             if not raw_pose.face_detected:
                 return
             if raw_pose.is_blinking:
@@ -487,14 +533,28 @@ class CalibrationWizard(QDialog):
             if 0 <= self.current_point_idx < len(self.calibration_points):
                 tx, ty, _ = self.calibration_points[self.current_point_idx]
                 key = (tx, ty)
-                self.target_samples.setdefault(key, []).append(
-                    (
+                if self._use_6tuple_features is None:
+                    self._use_6tuple_features = (
+                        raw_pose.tracker_name == "mediapipe"
+                    )
+
+                if self._use_6tuple_features:
+                    sample: tuple[float, ...] = (
+                        float(raw_pose.eye_gaze_x),
+                        float(raw_pose.eye_gaze_y),
+                        float(raw_pose.yaw),
+                        float(raw_pose.pitch),
+                        float(raw_pose.blend_gaze_x),
+                        float(raw_pose.blend_gaze_y),
+                    )
+                else:
+                    sample = (
                         float(raw_pose.gaze_x),
                         float(raw_pose.gaze_y),
                         float(raw_pose.yaw),
                         float(raw_pose.pitch),
                     )
-                )
+                self.target_samples.setdefault(key, []).append(sample)
 
     def update_animation(self) -> None:
         self.pulse_phase += 0.08
@@ -512,7 +572,9 @@ class CalibrationWizard(QDialog):
         self.stack.setCurrentIndex(1)
         self.btn_action.setVisible(False)
         self.current_point_idx = 0
+        self.point_phase = "settle"
         self.skipped_blink_frames = 0
+        self._use_6tuple_features = None
         self.target_samples = {
             (pt[0], pt[1]): [] for pt in self.calibration_points
         }
@@ -536,15 +598,32 @@ class CalibrationWizard(QDialog):
             self._finish_calibration()
             return
 
+        # Phase 1: Gaze settling (amber ring, no samples collected)
         tx, ty, label = self.calibration_points[self.current_point_idx]
+        self.point_phase = "settle"
         self.page_gaze.set_target(
-            tx, ty, label, duration_ms=self.point_duration_ms
+            tx,
+            ty,
+            label,
+            duration_ms=self.settle_duration_ms,
+            phase="settle",
         )
-        self.point_timer.start(self.point_duration_ms)
+        self.point_timer.start(self.settle_duration_ms)
 
-    def on_point_finished(self) -> None:
+    def on_phase_timer_finished(self) -> None:
         if self._cleaned_up or self.current_step != 1:
             return
+
+        if self.point_phase == "settle":
+            # Transition to Phase 2: Fixation capture (violet/green ring)
+            self.point_phase = "capture"
+            self.page_gaze.set_phase(
+                phase="capture",
+                duration_ms=self.capture_duration_ms,
+            )
+            self.point_timer.start(self.capture_duration_ms)
+            return
+
         self.current_point_idx += 1
         self.advance_gaze_point()
 
@@ -560,6 +639,18 @@ class CalibrationWizard(QDialog):
         )
         total_samples = sum(len(v) for v in self.target_samples.values())
         quality_text, quality_color = calibration_quality_label(self.fitted_profile)
+        acc_pct = calibration_accuracy_pct(self.fitted_profile)
+
+        target_err_norm = (
+            float(self.fitted_profile.target_rmse_norm)
+            if self.fitted_profile.target_rmse_norm > 0.0
+            else float(self.fitted_profile.rmse_norm)
+        )
+        target_err_deg = (
+            float(self.fitted_profile.target_rmse_deg)
+            if self.fitted_profile.target_rmse_deg > 0.0
+            else float(self.fitted_profile.rmse_deg)
+        )
 
         mode_str = (
             "9 pkt (siatka 3×3)"
@@ -584,9 +675,11 @@ class CalibrationWizard(QDialog):
             )
             self.res_title.setText("Kalibracja Pełnoekranowa Ukończona")
             self.res_detail.setText(
-                f"Jakość dopasowania: <b style='color: {quality_color};'>{quality_text}</b><br>"
-                f"Zmierzony błąd kątowy (RMSE): <b>{self.fitted_profile.rmse_deg:.2f}°</b> "
-                f"(ekran: <b>{self.fitted_profile.rmse_norm * 100.0:.1f}%</b>)<br>"
+                f"Dokładność dopasowania: <b style='color: {quality_color};'>"
+                f"{acc_pct:.1f}% ({quality_text})</b><br>"
+                f"Błąd ekranu (RMSE): <b>{target_err_norm * 100.0:.1f}% (~{target_err_deg:.2f}°)</b><br>"
+                f"Rozrzut próbek (RMSE): <b>{self.fitted_profile.rmse_norm * 100.0:.1f}% "
+                f"(~{self.fitted_profile.rmse_deg:.2f}°)</b><br>"
                 f"Tryb: <b>{mode_str}</b> | Model: <b>{model_str}</b><br>"
                 f"Aktywny silnik: <b>{engine_str}</b> | "
                 f"Punkty: <b>{self.fitted_profile.point_count} / {len(self.calibration_points)}</b> "

@@ -13,6 +13,7 @@ from app.core.calibration_math import (
     compute_recenter_offsets,
     fit_gaze_calibration,
     get_calibration_targets,
+    reject_outliers_mad,
     trim_saccade_samples,
 )
 from app.core.models import CalibrationProfile, Pose6DoF
@@ -123,11 +124,12 @@ class TestCalibrationMath(unittest.TestCase):
         self.assertGreater(high_prof.rmse_norm, low_prof.rmse_norm * 2.0)
         self.assertGreater(high_prof.rmse_deg, low_prof.rmse_deg * 2.0)
 
-        # Independently verify exact RMSE calculation over trimmed samples
+        # Independently verify exact RMSE calculation over trimmed + MAD-cleaned samples
         sq_norm_errs: list[float] = []
         sq_deg_errs: list[float] = []
         for (sx, sy), raw_samples in low_noise_ds.items():
-            for gx, gy in trim_saccade_samples(raw_samples, trim_ratio=0.25):
+            cleaned = reject_outliers_mad(trim_saccade_samples(raw_samples, trim_ratio=0.25))
+            for gx, gy in cleaned:
                 px, py = apply_gaze_calibration(gx, gy, low_prof, clamp=False)
                 ex = px - sx
                 ey = py - sy
@@ -291,11 +293,12 @@ class TestCalibrationMath(unittest.TestCase):
         self.assertGreater(profile.rmse_norm, 0.0)
         self.assertGreater(profile.rmse_deg, 0.0)
 
-        # Independently verify exact RMSE computation over trimmed 4-tuple samples
+        # Independently verify exact RMSE computation over trimmed + MAD-cleaned 4-tuple samples
         sq_norm_errs: list[float] = []
         sq_deg_errs: list[float] = []
         for (sx, sy), raw_samples in dataset.items():
-            for gx, gy, yaw, pitch in trim_saccade_samples(raw_samples, trim_ratio=0.25):
+            cleaned = reject_outliers_mad(trim_saccade_samples(raw_samples, trim_ratio=0.25))
+            for gx, gy, yaw, pitch in cleaned:
                 px, py = apply_gaze_calibration(gx, gy, profile, clamp=False, yaw=yaw, pitch=pitch)
                 ex = px - sx
                 ey = py - sy
@@ -344,6 +347,112 @@ class TestCalibrationMath(unittest.TestCase):
             px, py = apply_gaze_calibration(gx, gy, profile, clamp=True, yaw=8.0, pitch=-5.0)
             self.assertAlmostEqual(px, sx, delta=0.01)
             self.assertAlmostEqual(py, sy, delta=0.01)
+
+    def test_reject_outliers_mad(self) -> None:
+        rng = np.random.default_rng(99)
+        clean = [
+            (10.0 + float(rng.normal(0.0, 0.3)), -5.0 + float(rng.normal(0.0, 0.3)))
+            for _ in range(15)
+        ]
+        outliers = [(95.0, -80.0), (-60.0, 70.0)]
+        mixed = clean[:5] + [outliers[0]] + clean[5:10] + [outliers[1]] + clean[10:]
+
+        kept = reject_outliers_mad(mixed, z_thresh=2.8)
+        self.assertNotIn(outliers[0], kept)
+        self.assertNotIn(outliers[1], kept)
+        self.assertGreaterEqual(len(kept), 12)
+
+        # Edge cases: <= 3 samples preserved; tight threshold still keeps >= 3 samples
+        small = [(1.0, 2.0), (1.1, 2.1), (99.0, -99.0)]
+        self.assertEqual(reject_outliers_mad(small), small)
+        self.assertGreaterEqual(len(reject_outliers_mad(mixed, z_thresh=0.5)), 3)
+
+    def test_nine_point_eye_head_poly_loocv_generalizes_to_unseen_points(self) -> None:
+        """9-point 6-tuple eye_head_poly with z-score standardization, MAD rejection, and LOOCV ridge."""
+        targets = get_calibration_targets(9)
+        rng = np.random.default_rng(2505)
+
+        # Realistic coupled eye + blendshape + head + quadratic ground truth:
+        #   sx = 0.50 + 0.011*ex + 0.004*yaw + 0.12*bx + 0.000025*ex^2   (bx ~= ex/35)
+        #   sy = 0.50 + 0.014*ey - 0.005*pitch + 0.14*by + 0.000020*ey^2 (by ~= ey/25)
+        def _synth_6tuple(sx: float, sy: float, yaw: float, pitch: float) -> tuple[float, float, float, float]:
+            ex = (sx - 0.50 - 0.004 * yaw) / (0.011 + 0.12 / 35.0)
+            ey = (sy - 0.50 + 0.005 * pitch) / (0.014 + 0.14 / 25.0)
+            for _ in range(5):
+                bx = max(-1.0, min(1.0, ex / 35.0))
+                by = max(-1.0, min(1.0, ey / 25.0))
+                ex = (sx - 0.50 - 0.004 * yaw - 0.12 * bx - 0.000025 * ex * ex) / 0.011
+                ey = (sy - 0.50 + 0.005 * pitch - 0.14 * by - 0.000020 * ey * ey) / 0.014
+            bx = max(-1.0, min(1.0, ex / 35.0))
+            by = max(-1.0, min(1.0, ey / 25.0))
+            return (ex, ey, bx, by)
+
+        dataset: dict[tuple[float, float], list[tuple[float, float, float, float, float, float]]] = {}
+        for sx, sy in targets:
+            samples: list[tuple[float, float, float, float, float, float]] = []
+            # 6 initial saccade transition outliers (dropped by trim_ratio=0.20)
+            for _ in range(6):
+                samples.append((70.0, -60.0, 0.0, 0.0, 1.0, -1.0))
+            for i in range(26):
+                yaw = float(rng.uniform(-12.0, 12.0))
+                pitch = float(rng.uniform(-8.0, 8.0))
+                ex0, ey0, bx0, by0 = _synth_6tuple(sx, sy, yaw, pitch)
+                if i in (5, 17):
+                    # Inject 2 mid-fixation blink/glitch outliers to verify MAD rejection
+                    samples.append((ex0 + 45.0, ey0 - 40.0, yaw, pitch, -0.95, 0.95))
+                else:
+                    samples.append(
+                        (
+                            ex0 + float(rng.normal(0.0, 0.35)),
+                            ey0 + float(rng.normal(0.0, 0.35)),
+                            yaw,
+                            pitch,
+                            max(-1.0, min(1.0, bx0 + float(rng.normal(0.0, 0.012)))),
+                            max(-1.0, min(1.0, by0 + float(rng.normal(0.0, 0.012)))),
+                        )
+                    )
+            dataset[(sx, sy)] = samples
+
+        # ridge_alpha=None activates Leave-One-Target-Out CV
+        profile = fit_gaze_calibration(dataset, trim_ratio=0.20, ridge_alpha=None)
+
+        self.assertTrue(profile.calibrated)
+        self.assertEqual(profile.model_type, "eye_head_poly")
+        self.assertEqual(profile.calibration_mode, "9pt")
+        self.assertEqual(profile.point_count, 9)
+        self.assertEqual(len(profile.feature_weights_x or []), 10)
+        self.assertEqual(len(profile.feature_weights_y or []), 10)
+        self.assertEqual(len(profile.feature_means or []), 10)
+        self.assertEqual(len(profile.feature_stds or []), 10)
+        self.assertGreater(profile.target_rmse_norm, 0.0)
+        self.assertLess(profile.target_rmse_norm, 0.02)
+        self.assertGreater(profile.target_rmse_deg, 0.0)
+
+        # Evaluate generalization on UNSEEN screen points under non-zero head rotations
+        unseen_points = [
+            (0.30, 0.30, 9.0, -5.0),
+            (0.70, 0.30, -8.0, 4.0),
+            (0.30, 0.70, -6.0, -6.0),
+            (0.70, 0.70, 10.0, 6.0),
+            (0.25, 0.50, 5.0, 0.0),
+            (0.75, 0.50, -5.0, 3.0),
+        ]
+        for sx, sy, yaw, pitch in unseen_points:
+            ex0, ey0, bx0, by0 = _synth_6tuple(sx, sy, yaw, pitch)
+            pred_x, pred_y = apply_gaze_calibration(
+                ex0 + yaw,
+                ey0 - pitch,
+                profile,
+                clamp=True,
+                yaw=yaw,
+                pitch=pitch,
+                eye_x=ex0,
+                eye_y=ey0,
+                blend_x=bx0,
+                blend_y=by0,
+            )
+            err = math.hypot(pred_x - sx, pred_y - sy)
+            self.assertLess(err, 0.03, f"Unseen target ({sx}, {sy}) error {err:.4f} >= 0.03")
 
 
 if __name__ == "__main__":

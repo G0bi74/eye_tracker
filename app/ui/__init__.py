@@ -3,6 +3,7 @@
 from app.ui.calibration_wizard import (
     CalibrationWizard,
     GazeDotCanvas,
+    calibration_accuracy_pct,
     calibration_model_label,
     calibration_quality_label,
 )
@@ -17,6 +18,7 @@ __all__ = [
     "GazeOverlayWindow",
     "HeadOrientationGizmo",
     "VideoPreviewWidget",
+    "calibration_accuracy_pct",
     "calibration_model_label",
     "calibration_quality_label",
 ]

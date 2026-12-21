@@ -221,3 +221,111 @@ class PoseFilterBank:
             gaze_x=self.filters["gaze_x"].filter(t, pose.gaze_x),
             gaze_y=self.filters["gaze_y"].filter(t, pose.gaze_y),
         )
+
+
+class GazeFixationFilter:
+    """Adaptive fixation/saccade 2D filter for normalized screen gaze coordinates ``[0..1]``.
+
+    - During steady fixation (low velocity): applies heavy adaptive steady-state damping
+      plus a gentle anti-jitter hysteresis deadband so the gaze bubble rests completely still.
+    - During fast saccades (> ~3-4% screen jump): high ``beta`` rapidly raises cutoff
+      frequency so the indicator snaps to the new target within a few frames.
+    """
+
+    def __init__(
+        self,
+        smoothing: float = 0.5,
+        base_min_cutoff: float = 0.55,
+        beta: float = 12.0,
+        d_cutoff: float = 1.0,
+        adaptive_exponent: float = 1.6,
+        adaptive_importance: float = 0.78,
+        steady_speed_ref: float = 0.25,
+        base_deadband: float = 0.004,
+    ) -> None:
+        self._smoothing: float = _clamp(float(smoothing), 0.0, 1.0)
+        self._base_min_cutoff: float = max(0.05, float(base_min_cutoff))
+        self._base_beta: float = max(0.0, float(beta))
+        self._d_cutoff: float = max(0.1, float(d_cutoff))
+        self._adaptive_exponent: float = max(0.5, float(adaptive_exponent))
+        self._adaptive_importance: float = _clamp(float(adaptive_importance), 0.0, 0.95)
+        self._steady_speed_ref: float = max(0.01, float(steady_speed_ref))
+        self._base_deadband: float = max(0.0, float(base_deadband))
+
+        fc, deadband = self._scaled_params(self._smoothing)
+        self._deadband: float = deadband
+        self._fx = OneEuroFilter(
+            min_cutoff=fc,
+            beta=self._base_beta,
+            d_cutoff=self._d_cutoff,
+            adaptive_exponent=self._adaptive_exponent,
+            adaptive_importance=self._adaptive_importance,
+            steady_speed_ref=self._steady_speed_ref,
+        )
+        self._fy = OneEuroFilter(
+            min_cutoff=fc,
+            beta=self._base_beta,
+            d_cutoff=self._d_cutoff,
+            adaptive_exponent=self._adaptive_exponent,
+            adaptive_importance=self._adaptive_importance,
+            steady_speed_ref=self._steady_speed_ref,
+        )
+        self._out_x: Optional[float] = None
+        self._out_y: Optional[float] = None
+
+    def _scaled_params(self, smoothing: float) -> tuple[float, float]:
+        s = _clamp(float(smoothing), 0.0, 1.0)
+        # smoothing=0.5 -> 1.0x nominal; 0.0 -> 2.0x cutoff / lighter deadband; 1.0 -> 0.5x cutoff
+        fc_scale = 2.0 ** (1.0 - 2.0 * s)
+        fc = self._base_min_cutoff * fc_scale
+        deadband = self._base_deadband * (0.4 + 1.2 * s)
+        return fc, deadband
+
+    @property
+    def smoothing(self) -> float:
+        return self._smoothing
+
+    def set_smoothing(self, smoothing: float) -> None:
+        """Dynamically adjust smoothing ``[0.0..1.0]`` without clearing filter state."""
+        self._smoothing = _clamp(float(smoothing), 0.0, 1.0)
+        fc, deadband = self._scaled_params(self._smoothing)
+        self._deadband = deadband
+        self._fx.update_params(min_cutoff=fc)
+        self._fy.update_params(min_cutoff=fc)
+
+    def reset(self) -> None:
+        """Reset internal filter and hysteresis state."""
+        self._fx.reset()
+        self._fy.reset()
+        self._out_x = None
+        self._out_y = None
+
+    def filter_point(self, t: float, sx: float, sy: float) -> tuple[float, float]:
+        """Filter normalized screen gaze point ``(sx, sy)`` at timestamp ``t``."""
+        raw_x = float(sx)
+        raw_y = float(sy)
+        if not (math.isfinite(raw_x) and math.isfinite(raw_y)):
+            if self._out_x is not None and self._out_y is not None:
+                return (self._out_x, self._out_y)
+            return (0.5, 0.5)
+
+        cand_x = self._fx.filter(t, raw_x)
+        cand_y = self._fy.filter(t, raw_y)
+
+        if self._out_x is None or self._out_y is None:
+            self._out_x = cand_x
+            self._out_y = cand_y
+            return (self._out_x, self._out_y)
+
+        dist = math.hypot(cand_x - self._out_x, cand_y - self._out_y)
+        if dist < self._deadband:
+            return (self._out_x, self._out_y)
+
+        self._out_x = cand_x
+        self._out_y = cand_y
+        return (self._out_x, self._out_y)
+
+
+def create_gaze_screen_filter(smoothing: float = 0.5) -> GazeFixationFilter:
+    """Create a configured ``GazeFixationFilter`` for normalized screen coordinates ``[0..1]``."""
+    return GazeFixationFilter(smoothing=smoothing)

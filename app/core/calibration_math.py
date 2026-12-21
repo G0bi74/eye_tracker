@@ -1,4 +1,4 @@
-"""Gaze calibration regression (affine, linear head-compensated, polynomial ridge) and recenter math."""
+"""Gaze calibration regression (affine, head-compensated, 6-feature polynomial LOOCV ridge) and recenter math."""
 
 from __future__ import annotations
 
@@ -35,6 +35,8 @@ CALIBRATION_TARGETS_9PT: tuple[tuple[float, float], ...] = (
     (0.90, 0.90),
 )
 
+LOOCV_RIDGE_CANDIDATES: tuple[float, ...] = (0.01, 0.05, 0.2, 0.8, 2.5)
+
 
 def get_calibration_targets(num_points: int = 9) -> list[tuple[float, float]]:
     """Return normalized screen target coordinates starting from center.
@@ -53,8 +55,8 @@ def trim_saccade_samples(
 ) -> list[tuple[float, ...]]:
     """Drop initial saccade transition samples collected when moving to a new target.
 
-    Preserves sample tuple arity (supports both 2-tuples ``(gx, gy)`` and
-    4-tuples ``(gx, gy, yaw, pitch)``). Always retains at least 1 sample if non-empty.
+    Preserves sample tuple arity (supports 2-tuples, 4-tuples, and 6-tuples).
+    Always retains at least 1 sample if non-empty.
     """
     sample_list = [tuple(float(v) for v in sample) for sample in samples]
     n = len(sample_list)
@@ -67,6 +69,37 @@ def trim_saccade_samples(
 
     drop = min(n - 1, int(n * ratio))
     return sample_list[drop:]
+
+
+def reject_outliers_mad(
+    samples: Sequence[Sequence[float]],
+    z_thresh: float = 2.8,
+) -> list[tuple[float, ...]]:
+    """Reject outlier frames per calibration target using median and MAD.
+
+    Uses robust scale ``max(1.4826 * mad, 1e-4)`` per feature column. Retains at
+    least 3 samples (the 3 closest to the median) whenever the input has ``>= 3``
+    samples, and returns the input unchanged when ``len(samples) <= 3``.
+    """
+    sample_list = [tuple(float(v) for v in sample) for sample in samples]
+    n = len(sample_list)
+    if n <= 3:
+        return sample_list
+
+    thresh = max(0.5, float(z_thresh))
+    arr = np.asarray(sample_list, dtype=np.float64)
+    med = np.median(arr, axis=0)
+    abs_dev = np.abs(arr - med)
+    mad = np.median(abs_dev, axis=0)
+    scale = np.maximum(1.4826 * mad, 1e-4)
+    max_z = np.max(abs_dev / scale, axis=1)
+
+    kept_indices = [i for i in range(n) if float(max_z[i]) <= thresh]
+    if len(kept_indices) >= 3:
+        return [sample_list[i] for i in kept_indices]
+
+    best_three = sorted(int(i) for i in np.argsort(max_z)[:3])
+    return [sample_list[i] for i in best_three]
 
 
 def _solve_ridge(design: np.ndarray, target: np.ndarray, ridge_alpha: float) -> np.ndarray:
@@ -90,7 +123,64 @@ def _solve_ridge(design: np.ndarray, target: np.ndarray, ridge_alpha: float) -> 
     return weights
 
 
-def _build_head_features(
+def _standardize_design(design_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Z-score standardize columns ``1..P-1`` while leaving bias column ``0`` untouched."""
+    num_features = design_raw.shape[1]
+    means = np.zeros(num_features, dtype=np.float64)
+    stds = np.ones(num_features, dtype=np.float64)
+    standardized = design_raw.copy()
+
+    for j in range(1, num_features):
+        col = design_raw[:, j]
+        m = float(np.mean(col))
+        s = float(np.std(col))
+        means[j] = m
+        stds[j] = s if s > 1e-6 else 1.0
+        standardized[:, j] = (col - m) / stds[j]
+
+    return standardized, means, stds
+
+
+def _select_ridge_alpha_loocv(
+    design_std: np.ndarray,
+    sx_arr: np.ndarray,
+    sy_arr: np.ndarray,
+    target_ids: np.ndarray,
+    num_targets: int,
+    candidates: Sequence[float] = LOOCV_RIDGE_CANDIDATES,
+) -> float:
+    """Pick ridge alpha minimizing Leave-One-Target-Out CV squared screen error."""
+    if num_targets < 2:
+        return float(candidates[0])
+
+    best_alpha = float(candidates[0])
+    best_mse = float("inf")
+
+    for cand in candidates:
+        alpha = float(cand)
+        sq_err_sum = 0.0
+        val_count = 0
+        for tid in range(num_targets):
+            val_mask = target_ids == tid
+            train_mask = ~val_mask
+            if not np.any(val_mask) or not np.any(train_mask):
+                continue
+            wx = _solve_ridge(design_std[train_mask], sx_arr[train_mask], alpha)
+            wy = _solve_ridge(design_std[train_mask], sy_arr[train_mask], alpha)
+            ex = design_std[val_mask] @ wx - sx_arr[val_mask]
+            ey = design_std[val_mask] @ wy - sy_arr[val_mask]
+            sq_err_sum += float(np.sum(ex * ex + ey * ey))
+            val_count += int(np.sum(val_mask))
+
+        mse = sq_err_sum / max(1, val_count)
+        if mse < best_mse:
+            best_mse = mse
+            best_alpha = alpha
+
+    return best_alpha
+
+
+def _build_features_4tuple(
     gx: np.ndarray,
     gy: np.ndarray,
     yaw: np.ndarray,
@@ -103,26 +193,85 @@ def _build_head_features(
     return np.column_stack((ones, gx, gy, yaw, pitch))
 
 
+def _build_features_6tuple(
+    ex: np.ndarray,
+    ey: np.ndarray,
+    yaw: np.ndarray,
+    pitch: np.ndarray,
+    bx: np.ndarray,
+    by: np.ndarray,
+    model_type: str,
+) -> np.ndarray:
+    ones = np.ones_like(ex)
+    if model_type == "eye_head_poly":
+        return np.column_stack((ones, ex, ey, yaw, pitch, bx, by, ex * ex, ey * ey, ex * ey))
+    return np.column_stack((ones, ex, ey, yaw, pitch, bx, by))
+
+
+def _compute_rmse_metrics(
+    pred_x: np.ndarray,
+    pred_y: np.ndarray,
+    sx_arr: np.ndarray,
+    sy_arr: np.ndarray,
+    target_ids: np.ndarray,
+    target_coords: list[tuple[float, float]],
+    fov_x: float,
+    fov_y: float,
+) -> tuple[float, float, float, float]:
+    """Compute both per-sample RMSE and per-target centroid RMSE (norm and deg)."""
+    err_x = pred_x - sx_arr
+    err_y = pred_y - sy_arr
+    rmse_norm = float(math.sqrt(float(np.mean(err_x ** 2 + err_y ** 2))))
+    rmse_deg = float(
+        math.sqrt(float(np.mean((err_x * fov_x) ** 2 + (err_y * fov_y) ** 2)))
+    )
+
+    target_sq_norm: list[float] = []
+    target_sq_deg: list[float] = []
+    for tid, (tsx, tsy) in enumerate(target_coords):
+        mask = target_ids == tid
+        if not np.any(mask):
+            continue
+        tex = float(np.mean(pred_x[mask])) - tsx
+        tey = float(np.mean(pred_y[mask])) - tsy
+        target_sq_norm.append(tex * tex + tey * tey)
+        target_sq_deg.append((tex * fov_x) ** 2 + (tey * fov_y) ** 2)
+
+    if target_sq_norm:
+        target_rmse_norm = float(math.sqrt(sum(target_sq_norm) / len(target_sq_norm)))
+        target_rmse_deg = float(math.sqrt(sum(target_sq_deg) / len(target_sq_deg)))
+    else:
+        target_rmse_norm = rmse_norm
+        target_rmse_deg = rmse_deg
+
+    return rmse_norm, rmse_deg, target_rmse_norm, target_rmse_deg
+
+
 def fit_gaze_calibration(
     target_samples: Mapping[tuple[float, float], Sequence[Sequence[float]]],
     trim_ratio: float = 0.25,
     screen_fov_deg_x: float = 50.0,
     screen_fov_deg_y: float = 30.0,
     recenter_offsets: Optional[dict[str, float]] = None,
-    ridge_alpha: float = 1e-3,
+    ridge_alpha: Optional[float] = None,
+    mad_z_thresh: float = 2.8,
 ) -> CalibrationProfile:
     """Fit gaze-to-screen calibration model from per-target samples.
 
-    Accepts either:
+    Accepts:
     - 2-tuples ``(gx, gy)`` -> 2D least-squares ``"affine"`` (with 1D offset+scale fallback)
     - 4-tuples ``(gx, gy, yaw, pitch)``:
-      - ``>= 8`` targets (9-pt): regularized 8-feature polynomial ``"poly_head"``
-        ``[1, gx, gy, yaw, pitch, gx^2, gy^2, gx*gy]``
-      - ``4..7`` targets (5-pt): regularized 5-feature linear ``"linear_head"``
-        ``[1, gx, gy, yaw, pitch]``
-      - ``< 4`` targets: graceful fallback to ``"affine"`` / 1D offset+scale.
+      - ``>= 8`` targets (9-pt): z-score standardized ridge ``"poly_head"`` (8 features)
+      - ``4..7`` targets (5-pt): z-score standardized ridge ``"linear_head"`` (5 features)
+    - 6-tuples ``(eye_x, eye_y, yaw, pitch, blend_x, blend_y)``:
+      - ``>= 8`` targets (9-pt): z-score standardized ridge ``"eye_head_poly"`` (10 features)
+      - ``4..7`` targets (5-pt): z-score standardized ridge ``"eye_head_linear"`` (7 features)
 
-    Computes true ``rmse_norm`` and estimated angular ``rmse_deg`` over all trimmed samples.
+    Applies ``trim_saccade_samples`` followed by ``reject_outliers_mad``.
+    When ``ridge_alpha is None``, selects optimal regularization via Leave-One-Target-Out
+    Cross-Validation (LOOCV) over ``(0.01, 0.05, 0.2, 0.8, 2.5)``.
+    Computes both per-sample ``rmse_norm``/``rmse_deg`` and per-target centroid
+    ``target_rmse_norm``/``target_rmse_deg``.
     """
     offsets = (
         dict(recenter_offsets)
@@ -130,80 +279,118 @@ def fit_gaze_calibration(
         else default_recenter_offsets()
     )
 
-    gx_vals: list[float] = []
-    gy_vals: list[float] = []
+    c0_vals: list[float] = []
+    c1_vals: list[float] = []
     yaw_vals: list[float] = []
     pitch_vals: list[float] = []
+    bx_vals: list[float] = []
+    by_vals: list[float] = []
     sx_vals: list[float] = []
     sy_vals: list[float] = []
-    valid_targets = 0
+    target_id_vals: list[int] = []
+    target_coords: list[tuple[float, float]] = []
+
     has_head_pose = True
+    has_blend_channels = True
 
     for (target_sx, target_sy), raw_samples in target_samples.items():
         if not raw_samples:
             continue
         trimmed = trim_saccade_samples(raw_samples, trim_ratio=trim_ratio)
-        if not trimmed:
+        cleaned = reject_outliers_mad(trimmed, z_thresh=mad_z_thresh)
+        if not cleaned:
             continue
-        valid_targets += 1
-        for sample in trimmed:
+
+        tid = len(target_coords)
+        target_coords.append((float(target_sx), float(target_sy)))
+        for sample in cleaned:
             if len(sample) < 2:
                 continue
-            gx_vals.append(float(sample[0]))
-            gy_vals.append(float(sample[1]))
+            c0_vals.append(float(sample[0]))
+            c1_vals.append(float(sample[1]))
             if len(sample) >= 4:
                 yaw_vals.append(float(sample[2]))
                 pitch_vals.append(float(sample[3]))
             else:
                 has_head_pose = False
+                has_blend_channels = False
                 yaw_vals.append(0.0)
                 pitch_vals.append(0.0)
+
+            if len(sample) >= 6:
+                bx_vals.append(float(sample[4]))
+                by_vals.append(float(sample[5]))
+            else:
+                has_blend_channels = False
+                bx_vals.append(0.0)
+                by_vals.append(0.0)
+
             sx_vals.append(float(target_sx))
             sy_vals.append(float(target_sy))
+            target_id_vals.append(tid)
 
-    if valid_targets == 0 or not gx_vals:
+    valid_targets = len(target_coords)
+    if valid_targets == 0 or not c0_vals:
         return CalibrationProfile(calibrated=False, recenter_offsets=offsets)
 
-    gx_arr = np.asarray(gx_vals, dtype=np.float64)
-    gy_arr = np.asarray(gy_vals, dtype=np.float64)
+    c0_arr = np.asarray(c0_vals, dtype=np.float64)
+    c1_arr = np.asarray(c1_vals, dtype=np.float64)
     yaw_arr = np.asarray(yaw_vals, dtype=np.float64)
     pitch_arr = np.asarray(pitch_vals, dtype=np.float64)
+    bx_arr = np.asarray(bx_vals, dtype=np.float64)
+    by_arr = np.asarray(by_vals, dtype=np.float64)
     sx_arr = np.asarray(sx_vals, dtype=np.float64)
     sy_arr = np.asarray(sy_vals, dtype=np.float64)
+    target_ids = np.asarray(target_id_vals, dtype=np.int64)
 
+    fov_x = float(screen_fov_deg_x)
+    fov_y = float(screen_fov_deg_y)
     calibration_mode = "9pt" if valid_targets >= 8 else "5pt"
 
-    # Head-compensated polynomial / linear ridge regression for 4-tuple samples
+    # Standardized ridge models (6-tuple eye+head+blend or 4-tuple gaze+head)
     if has_head_pose and valid_targets >= 4:
-        model_type = "poly_head" if valid_targets >= 8 else "linear_head"
-        phi = _build_head_features(gx_arr, gy_arr, yaw_arr, pitch_arr, model_type)
-        w_x = _solve_ridge(phi, sx_arr, ridge_alpha=ridge_alpha)
-        w_y = _solve_ridge(phi, sy_arr, ridge_alpha=ridge_alpha)
-
-        pred_x = phi @ w_x
-        pred_y = phi @ w_y
-        err_x = pred_x - sx_arr
-        err_y = pred_y - sy_arr
-
-        rmse_norm = float(math.sqrt(float(np.mean(err_x ** 2 + err_y ** 2))))
-        rmse_deg = float(
-            math.sqrt(
-                float(
-                    np.mean(
-                        (err_x * float(screen_fov_deg_x)) ** 2
-                        + (err_y * float(screen_fov_deg_y)) ** 2
-                    )
-                )
+        if has_blend_channels:
+            model_type = "eye_head_poly" if valid_targets >= 8 else "eye_head_linear"
+            phi_raw = _build_features_6tuple(
+                c0_arr, c1_arr, yaw_arr, pitch_arr, bx_arr, by_arr, model_type
             )
+        else:
+            model_type = "poly_head" if valid_targets >= 8 else "linear_head"
+            phi_raw = _build_features_4tuple(c0_arr, c1_arr, yaw_arr, pitch_arr, model_type)
+
+        phi_std, means, stds = _standardize_design(phi_raw)
+
+        if ridge_alpha is None:
+            chosen_alpha = _select_ridge_alpha_loocv(
+                phi_std, sx_arr, sy_arr, target_ids, valid_targets
+            )
+        else:
+            chosen_alpha = max(0.0, float(ridge_alpha))
+
+        w_x = _solve_ridge(phi_std, sx_arr, chosen_alpha)
+        w_y = _solve_ridge(phi_std, sy_arr, chosen_alpha)
+
+        pred_x = phi_std @ w_x
+        pred_y = phi_std @ w_y
+        rmse_norm, rmse_deg, target_rmse_norm, target_rmse_deg = _compute_rmse_metrics(
+            pred_x, pred_y, sx_arr, sy_arr, target_ids, target_coords, fov_x, fov_y
         )
 
+        # Equivalent linear terms for legacy inspection
+        ax_lin = float(w_x[1] / stds[1])
+        bx_lin = float(w_x[2] / stds[2])
+        cx_lin = float(w_x[0] - ax_lin * means[1] - bx_lin * means[2])
+        ay_lin = float(w_y[1] / stds[1])
+        by_lin = float(w_y[2] / stds[2])
+        cy_lin = float(w_y[0] - ay_lin * means[1] - by_lin * means[2])
+
         return CalibrationProfile(
-            ax=float(w_x[1]),
-            bx=float(w_x[2]),
-            cx=float(w_x[0]),
-            ay=float(w_y[1]),
-            by=float(w_y[2]),
-            cy=float(w_y[0]),
+            ax=ax_lin,
+            bx=bx_lin,
+            cx=cx_lin,
+            ay=ay_lin,
+            by=by_lin,
+            cy=cy_lin,
             rmse_norm=rmse_norm,
             rmse_deg=rmse_deg,
             point_count=valid_targets,
@@ -213,35 +400,39 @@ def fit_gaze_calibration(
             calibration_mode=calibration_mode,
             feature_weights_x=[float(v) for v in w_x],
             feature_weights_y=[float(v) for v in w_y],
+            feature_means=[float(v) for v in means],
+            feature_stds=[float(v) for v in stds],
+            target_rmse_norm=target_rmse_norm,
+            target_rmse_deg=target_rmse_deg,
         )
 
     # Classic 2D affine least-squares regression (2-tuple samples or <4 targets)
     use_full_affine = False
-    if valid_targets >= 3 and len(gx_arr) >= 3:
-        centered = np.column_stack((gx_arr - np.mean(gx_arr), gy_arr - np.mean(gy_arr)))
+    if valid_targets >= 3 and len(c0_arr) >= 3:
+        centered = np.column_stack((c0_arr - np.mean(c0_arr), c1_arr - np.mean(c1_arr)))
         singular_values = np.linalg.svd(centered, compute_uv=False)
         if len(singular_values) == 2 and singular_values[0] > 1e-6:
             if (singular_values[1] / singular_values[0]) > 1e-4:
                 use_full_affine = True
 
     if use_full_affine:
-        design = np.column_stack((gx_arr, gy_arr, np.ones_like(gx_arr)))
+        design = np.column_stack((c0_arr, c1_arr, np.ones_like(c0_arr)))
         coef_x, *_ = np.linalg.lstsq(design, sx_arr, rcond=None)
         coef_y, *_ = np.linalg.lstsq(design, sy_arr, rcond=None)
         ax, bx, cx = (float(coef_x[0]), float(coef_x[1]), float(coef_x[2]))
         ay, by, cy = (float(coef_y[0]), float(coef_y[1]), float(coef_y[2]))
     else:
         # Degenerate / collinear / < 3 target fallback: independent 1D scale + offset
-        gx_mean = float(np.mean(gx_arr))
-        gy_mean = float(np.mean(gy_arr))
+        gx_mean = float(np.mean(c0_arr))
+        gy_mean = float(np.mean(c1_arr))
         sx_mean = float(np.mean(sx_arr))
         sy_mean = float(np.mean(sy_arr))
 
-        gx_var = float(np.mean((gx_arr - gx_mean) ** 2))
-        gy_var = float(np.mean((gy_arr - gy_mean) ** 2))
+        gx_var = float(np.mean((c0_arr - gx_mean) ** 2))
+        gy_var = float(np.mean((c1_arr - gy_mean) ** 2))
 
         if gx_var > 1e-6:
-            gx_cov = float(np.mean((gx_arr - gx_mean) * (sx_arr - sx_mean)))
+            gx_cov = float(np.mean((c0_arr - gx_mean) * (sx_arr - sx_mean)))
             ax = gx_cov / gx_var
         else:
             ax = DEFAULT_GAZE_AX
@@ -249,28 +440,17 @@ def fit_gaze_calibration(
         cx = sx_mean - ax * gx_mean
 
         if gy_var > 1e-6:
-            gy_cov = float(np.mean((gy_arr - gy_mean) * (sy_arr - sy_mean)))
+            gy_cov = float(np.mean((c1_arr - gy_mean) * (sy_arr - sy_mean)))
             by = gy_cov / gy_var
         else:
             by = DEFAULT_GAZE_BY
         ay = 0.0
         cy = sy_mean - by * gy_mean
 
-    pred_x = ax * gx_arr + bx * gy_arr + cx
-    pred_y = ay * gx_arr + by * gy_arr + cy
-    err_x = pred_x - sx_arr
-    err_y = pred_y - sy_arr
-
-    rmse_norm = float(math.sqrt(float(np.mean(err_x ** 2 + err_y ** 2))))
-    rmse_deg = float(
-        math.sqrt(
-            float(
-                np.mean(
-                    (err_x * float(screen_fov_deg_x)) ** 2
-                    + (err_y * float(screen_fov_deg_y)) ** 2
-                )
-            )
-        )
+    pred_x = ax * c0_arr + bx * c1_arr + cx
+    pred_y = ay * c0_arr + by * c1_arr + cy
+    rmse_norm, rmse_deg, target_rmse_norm, target_rmse_deg = _compute_rmse_metrics(
+        pred_x, pred_y, sx_arr, sy_arr, target_ids, target_coords, fov_x, fov_y
     )
 
     return CalibrationProfile(
@@ -289,6 +469,10 @@ def fit_gaze_calibration(
         calibration_mode=calibration_mode,
         feature_weights_x=None,
         feature_weights_y=None,
+        feature_means=None,
+        feature_stds=None,
+        target_rmse_norm=target_rmse_norm,
+        target_rmse_deg=target_rmse_deg,
     )
 
 
@@ -299,34 +483,54 @@ def apply_gaze_calibration(
     clamp: bool = True,
     yaw: float = 0.0,
     pitch: float = 0.0,
+    eye_x: Optional[float] = None,
+    eye_y: Optional[float] = None,
+    blend_x: float = 0.0,
+    blend_y: float = 0.0,
 ) -> tuple[float, float]:
-    """Map raw gaze ``(raw_gx, raw_gy)`` (and optional head ``yaw``, ``pitch``) to screen ``[0..1]``."""
+    """Map raw gaze features (and optional head pose / eye / blendshape channels) to screen ``[0..1]``."""
     prof = profile if profile is not None else CalibrationProfile()
     gx = float(raw_gx)
     gy = float(raw_gy)
     yaw_f = float(yaw)
     pitch_f = float(pitch)
+    ex = float(eye_x) if eye_x is not None else gx
+    ey = float(eye_y) if eye_y is not None else gy
+    bx = float(blend_x)
+    by = float(blend_y)
 
-    if (
-        prof.model_type == "poly_head"
-        and prof.feature_weights_x is not None
-        and prof.feature_weights_y is not None
-        and len(prof.feature_weights_x) == 8
-        and len(prof.feature_weights_y) == 8
-    ):
-        feats = (1.0, gx, gy, yaw_f, pitch_f, gx * gx, gy * gy, gx * gy)
-        sx = sum(w * f for w, f in zip(prof.feature_weights_x, feats))
-        sy = sum(w * f for w, f in zip(prof.feature_weights_y, feats))
-    elif (
-        prof.model_type == "linear_head"
-        and prof.feature_weights_x is not None
-        and prof.feature_weights_y is not None
-        and len(prof.feature_weights_x) == 5
-        and len(prof.feature_weights_y) == 5
-    ):
-        feats = (1.0, gx, gy, yaw_f, pitch_f)
-        sx = sum(w * f for w, f in zip(prof.feature_weights_x, feats))
-        sy = sum(w * f for w, f in zip(prof.feature_weights_y, feats))
+    feats: Optional[tuple[float, ...]] = None
+    wx = prof.feature_weights_x
+    wy = prof.feature_weights_y
+
+    if wx is not None and wy is not None:
+        if prof.model_type == "eye_head_poly" and len(wx) == 10 and len(wy) == 10:
+            feats = (1.0, ex, ey, yaw_f, pitch_f, bx, by, ex * ex, ey * ey, ex * ey)
+        elif prof.model_type == "eye_head_linear" and len(wx) == 7 and len(wy) == 7:
+            feats = (1.0, ex, ey, yaw_f, pitch_f, bx, by)
+        elif prof.model_type == "poly_head" and len(wx) == 8 and len(wy) == 8:
+            feats = (1.0, gx, gy, yaw_f, pitch_f, gx * gx, gy * gy, gx * gy)
+        elif prof.model_type == "linear_head" and len(wx) == 5 and len(wy) == 5:
+            feats = (1.0, gx, gy, yaw_f, pitch_f)
+
+    if feats is not None and wx is not None and wy is not None:
+        means = prof.feature_means
+        stds = prof.feature_stds
+        if (
+            means is not None
+            and stds is not None
+            and len(means) == len(feats)
+            and len(stds) == len(feats)
+        ):
+            eval_feats = [feats[0]] + [
+                (feats[j] - means[j]) / (stds[j] if abs(stds[j]) > 1e-12 else 1.0)
+                for j in range(1, len(feats))
+            ]
+        else:
+            eval_feats = list(feats)
+
+        sx = sum(w * f for w, f in zip(wx, eval_feats))
+        sy = sum(w * f for w, f in zip(wy, eval_feats))
     else:
         sx = prof.ax * gx + prof.bx * gy + prof.cx
         sy = prof.ay * gx + prof.by * gy + prof.cy

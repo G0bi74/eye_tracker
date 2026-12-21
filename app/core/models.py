@@ -38,7 +38,13 @@ RECENTER_AXES: tuple[str, ...] = (
     "gaze_y",
 )
 
-VALID_CALIBRATION_MODELS: tuple[str, ...] = ("affine", "linear_head", "poly_head")
+VALID_CALIBRATION_MODELS: tuple[str, ...] = (
+    "affine",
+    "linear_head",
+    "poly_head",
+    "eye_head_linear",
+    "eye_head_poly",
+)
 VALID_CALIBRATION_MODES: tuple[str, ...] = ("5pt", "9pt")
 
 DEFAULT_GAZE_AX: float = 1.0 / 90.0
@@ -84,6 +90,12 @@ class Pose6DoF:
     mesh_contours: Optional[list[list[Point2DF]]] = None
     processing_ms: float = 0.0
 
+    # Etap 2.5: separated eye-in-head gaze angles and neural blendshape gaze channels
+    eye_gaze_x: float = 0.0
+    eye_gaze_y: float = 0.0
+    blend_gaze_x: float = 0.0
+    blend_gaze_y: float = 0.0
+
     def copy(self) -> Pose6DoF:
         """Return a safe copy of this pose (duplicating mutable lists/contours)."""
         return Pose6DoF(
@@ -116,6 +128,10 @@ class Pose6DoF:
                 else None
             ),
             processing_ms=float(self.processing_ms),
+            eye_gaze_x=float(self.eye_gaze_x),
+            eye_gaze_y=float(self.eye_gaze_y),
+            blend_gaze_x=float(self.blend_gaze_x),
+            blend_gaze_y=float(self.blend_gaze_y),
         )
 
     def with_axes(
@@ -129,6 +145,10 @@ class Pose6DoF:
         roll: Optional[float] = None,
         gaze_x: Optional[float] = None,
         gaze_y: Optional[float] = None,
+        eye_gaze_x: Optional[float] = None,
+        eye_gaze_y: Optional[float] = None,
+        blend_gaze_x: Optional[float] = None,
+        blend_gaze_y: Optional[float] = None,
     ) -> Pose6DoF:
         """Return a copy of this pose with updated numeric axes and all metadata preserved."""
         cloned = self.copy()
@@ -148,6 +168,14 @@ class Pose6DoF:
             cloned.gaze_x = float(gaze_x)
         if gaze_y is not None:
             cloned.gaze_y = float(gaze_y)
+        if eye_gaze_x is not None:
+            cloned.eye_gaze_x = float(eye_gaze_x)
+        if eye_gaze_y is not None:
+            cloned.eye_gaze_y = float(eye_gaze_y)
+        if blend_gaze_x is not None:
+            cloned.blend_gaze_x = float(blend_gaze_x)
+        if blend_gaze_y is not None:
+            cloned.blend_gaze_y = float(blend_gaze_y)
         return cloned
 
 
@@ -164,10 +192,12 @@ class TrackingFrame:
 class CalibrationProfile:
     """Gaze-to-screen calibration model and raw-pose recenter offsets.
 
-    Supports three regression models:
+    Supports five regression models:
     - ``"affine"``: ``sx = ax*gx + bx*gy + cx``, ``sy = ay*gx + by*gy + cy``
     - ``"linear_head"``: 5-feature linear model ``[1, gx, gy, yaw, pitch]``
     - ``"poly_head"``: 8-feature polynomial model ``[1, gx, gy, yaw, pitch, gx^2, gy^2, gx*gy]``
+    - ``"eye_head_linear"``: 7-feature model ``[1, ex, ey, yaw, pitch, bx, by]``
+    - ``"eye_head_poly"``: 10-feature model ``[1, ex, ey, yaw, pitch, bx, by, ex^2, ey^2, ex*ey]``
     """
 
     ax: float = DEFAULT_GAZE_AX
@@ -187,6 +217,12 @@ class CalibrationProfile:
     calibration_mode: str = "5pt"
     feature_weights_x: Optional[list[float]] = None
     feature_weights_y: Optional[list[float]] = None
+
+    # Etap 2.5: z-score standardization statistics and per-target centroid RMSE
+    feature_means: Optional[list[float]] = None
+    feature_stds: Optional[list[float]] = None
+    target_rmse_norm: float = 0.0
+    target_rmse_deg: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize calibration profile to a JSON-compatible dictionary."""
@@ -217,6 +253,18 @@ class CalibrationProfile:
                 if self.feature_weights_y is not None
                 else None
             ),
+            "feature_means": (
+                [float(v) for v in self.feature_means]
+                if self.feature_means is not None
+                else None
+            ),
+            "feature_stds": (
+                [float(v) for v in self.feature_stds]
+                if self.feature_stds is not None
+                else None
+            ),
+            "target_rmse_norm": float(self.target_rmse_norm),
+            "target_rmse_deg": float(self.target_rmse_deg),
         }
 
     @classmethod
@@ -268,6 +316,8 @@ class CalibrationProfile:
 
         weights_x = _float_list("feature_weights_x")
         weights_y = _float_list("feature_weights_y")
+        means = _float_list("feature_means")
+        stds = _float_list("feature_stds")
 
         return cls(
             ax=_float("ax", defaults.ax),
@@ -285,4 +335,8 @@ class CalibrationProfile:
             calibration_mode=calibration_mode,
             feature_weights_x=weights_x,
             feature_weights_y=weights_y,
+            feature_means=means,
+            feature_stds=stds,
+            target_rmse_norm=max(0.0, _float("target_rmse_norm", defaults.target_rmse_norm)),
+            target_rmse_deg=max(0.0, _float("target_rmse_deg", defaults.target_rmse_deg)),
         )

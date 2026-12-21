@@ -45,6 +45,7 @@ from app.outputs.opentrack_udp import OpenTrackBroadcaster
 from app.tracking.camera_worker import CameraWorker, tracker_display_label
 from app.ui.calibration_wizard import (
     CalibrationWizard,
+    calibration_accuracy_pct,
     calibration_model_label,
     calibration_quality_label,
 )
@@ -104,6 +105,7 @@ class BeamEyeTrackerApp(QMainWindow):
         self.gaze_overlay: GazeOverlayWindow = GazeOverlayWindow(
             screen_index=self.settings.overlay_screen_index,
             calibration_profile=self.settings.calibration,
+            smoothing=self.settings.smoothing,
         )
 
         # Runtime UI State
@@ -913,10 +915,21 @@ class BeamEyeTrackerApp(QMainWindow):
         prof = self.settings.calibration
         if prof.calibrated:
             quality_text, quality_color = calibration_quality_label(prof)
+            acc_pct = calibration_accuracy_pct(prof)
+            err_deg = (
+                float(prof.target_rmse_deg)
+                if prof.target_rmse_deg > 0.0
+                else float(prof.rmse_deg)
+            )
+            err_norm = (
+                float(prof.target_rmse_norm)
+                if prof.target_rmse_norm > 0.0
+                else float(prof.rmse_norm)
+            )
             mode_txt = "9 pkt" if prof.calibration_mode == "9pt" else "5 pkt"
             model_txt = calibration_model_label(prof.model_type)
             self.badge_calib.setText(
-                f"● SKALIBROWANO ({mode_txt}, RMSE {prof.rmse_deg:.2f}°)"
+                f"● SKALIBROWANO ({acc_pct:.1f}% | {err_deg:.2f}°)"
             )
             self.badge_calib.setStyleSheet(
                 f"background-color: #064e3b; color: {quality_color}; "
@@ -924,10 +937,10 @@ class BeamEyeTrackerApp(QMainWindow):
             )
             self.lbl_calib_state.setText(
                 f"<b>Stan:</b> <span style='color: {quality_color};'>"
-                f"Skalibrowano ({quality_text}, RMSE: {prof.rmse_deg:.2f}°)</span><br>"
+                f"Skalibrowano (dokładność {acc_pct:.1f}% | błąd {err_deg:.2f}°)</span><br>"
                 f"<span style='color: #a1a1aa; font-size: 12px;'>"
-                f"Tryb: {mode_txt} ({prof.point_count} pkt) | {model_txt} "
-                f"(błąd ekranu: {prof.rmse_norm * 100.0:.1f}%).</span>"
+                f"Jakość: {quality_text} | {mode_txt} ({prof.point_count} pkt) | "
+                f"{model_txt} (błąd ekranu: {err_norm * 100.0:.1f}%).</span>"
             )
             self.btn_start_calib.setText("Wykonaj Ponowną Kalibrację")
         else:
@@ -1097,6 +1110,7 @@ class BeamEyeTrackerApp(QMainWindow):
         smooth = float(value) / 100.0
         self.lbl_smooth.setText(f"{value}%")
         self.settings.smoothing = smooth
+        self.gaze_overlay.set_smoothing(smooth)
         self._push_worker_settings()
 
     def on_udp_enabled_toggled(self, checked: bool) -> None:

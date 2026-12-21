@@ -2,9 +2,10 @@
 
 Uses ``apply_gaze_calibration()`` from ``app.core.calibration_math`` with the
 unified screen-space Y-down gaze convention (``+gaze_x`` right, ``+gaze_y`` down),
-passes head ``yaw``/``pitch`` for head-compensated calibration models, freezes
-gaze position while blinking, and supports multi-monitor placement via
-``screen_index``.
+forwards head ``yaw``/``pitch`` plus separated eye & blendshape gaze features,
+smooths screen coordinates through the adaptive fixation/saccade
+``GazeFixationFilter``, freezes position during blinks, and supports
+multi-monitor placement via ``screen_index``.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from app.config.settings_store import AppSettings
 from app.core.calibration_math import apply_gaze_calibration
-from app.core.filters import OneEuroFilter
+from app.core.filters import GazeFixationFilter, create_gaze_screen_filter
 from app.core.models import CalibrationProfile, Pose6DoF
 
 
@@ -29,6 +30,7 @@ class GazeOverlayWindow(QWidget):
         self,
         screen_index: int = 0,
         calibration_profile: Optional[CalibrationProfile] = None,
+        smoothing: float = 0.5,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -57,9 +59,10 @@ class GazeOverlayWindow(QWidget):
             else CalibrationProfile()
         )
 
-        # Light 1-Euro smoothing for calibrated raw-pose gaze screen coordinates
-        self._sx_filter = OneEuroFilter(min_cutoff=1.8, beta=0.4)
-        self._sy_filter = OneEuroFilter(min_cutoff=1.8, beta=0.4)
+        # Adaptive fixation/saccade screen-space filter
+        self._screen_filter: GazeFixationFilter = create_gaze_screen_filter(
+            smoothing=smoothing
+        )
 
         self.set_screen_index(screen_index)
 
@@ -78,15 +81,18 @@ class GazeOverlayWindow(QWidget):
             self.setGeometry(primary.geometry())
         return 0
 
+    def set_smoothing(self, smoothing: float) -> None:
+        """Update adaptive fixation/saccade filter smoothing in ``[0.0..1.0]``."""
+        self._screen_filter.set_smoothing(smoothing)
+
     def set_calibration_profile(
         self, profile: Optional[CalibrationProfile]
     ) -> None:
-        """Update the calibration profile and reset screen-coord filters."""
+        """Update the calibration profile and reset screen-coord fixation filter."""
         self.calibration_profile = (
             profile if profile is not None else CalibrationProfile()
         )
-        self._sx_filter.reset()
-        self._sy_filter.reset()
+        self._screen_filter.reset()
 
     def set_appearance(
         self,
@@ -120,13 +126,14 @@ class GazeOverlayWindow(QWidget):
         settings: AppSettings,
         allow_show: bool = True,
     ) -> None:
-        """Sync geometry, appearance, calibration, and visibility from ``AppSettings``."""
+        """Sync geometry, appearance, smoothing, calibration, and visibility."""
         self.set_screen_index(settings.overlay_screen_index)
         self.set_appearance(
             radius=settings.overlay_radius,
             alpha=settings.overlay_alpha,
             color_rgb=settings.overlay_color_rgb,
         )
+        self.set_smoothing(settings.smoothing)
         self.set_calibration_profile(settings.calibration)
         self.set_overlay_visible(bool(settings.overlay_enabled and allow_show))
 
@@ -144,11 +151,24 @@ class GazeOverlayWindow(QWidget):
         profile: Optional[CalibrationProfile] = None,
         yaw: float = 0.0,
         pitch: float = 0.0,
+        eye_x: Optional[float] = None,
+        eye_y: Optional[float] = None,
+        blend_x: float = 0.0,
+        blend_y: float = 0.0,
     ) -> None:
         """Map gaze ``(gx, gy)`` via ``apply_gaze_calibration()`` and repaint."""
         prof = profile if profile is not None else self.calibration_profile
         sx, sy = apply_gaze_calibration(
-            gx, gy, prof, clamp=True, yaw=yaw, pitch=pitch
+            gx,
+            gy,
+            prof,
+            clamp=True,
+            yaw=yaw,
+            pitch=pitch,
+            eye_x=eye_x,
+            eye_y=eye_y,
+            blend_x=blend_x,
+            blend_y=blend_y,
         )
         self.set_normalized_gaze(sx, sy)
 
@@ -160,9 +180,9 @@ class GazeOverlayWindow(QWidget):
         """Update bubble position from raw (when calibrated) or filtered pose.
 
         Freezes target position when face is lost or ``raw_pose.is_blinking`` is
-        True so blinking never causes spurious gaze jumps. When calibrated, passes
-        ``yaw`` and ``pitch`` from ``raw_pose`` to ``apply_gaze_calibration()``
-        and smooths screen coordinates with 1-Euro filters.
+        True so blinking never causes spurious gaze jumps. Passes full head, eye,
+        and blendshape features to ``apply_gaze_calibration()`` and smooths the
+        resulting screen coordinates through ``GazeFixationFilter``.
         """
         if not raw_pose.face_detected or raw_pose.is_blinking:
             return
@@ -175,13 +195,13 @@ class GazeOverlayWindow(QWidget):
                 clamp=True,
                 yaw=raw_pose.yaw,
                 pitch=raw_pose.pitch,
+                eye_x=raw_pose.eye_gaze_x,
+                eye_y=raw_pose.eye_gaze_y,
+                blend_x=raw_pose.blend_gaze_x,
+                blend_y=raw_pose.blend_gaze_y,
             )
-            now = time.monotonic()
-            sx = self._sx_filter.filter(now, raw_sx)
-            sy = self._sy_filter.filter(now, raw_sy)
-            self.set_normalized_gaze(sx, sy)
         else:
-            sx, sy = apply_gaze_calibration(
+            raw_sx, raw_sy = apply_gaze_calibration(
                 filtered_pose.gaze_x,
                 filtered_pose.gaze_y,
                 None,
@@ -189,7 +209,9 @@ class GazeOverlayWindow(QWidget):
                 yaw=filtered_pose.yaw,
                 pitch=filtered_pose.pitch,
             )
-            self.set_normalized_gaze(sx, sy)
+
+        sx, sy = self._screen_filter.filter_point(time.monotonic(), raw_sx, raw_sy)
+        self.set_normalized_gaze(sx, sy)
 
     def paintEvent(self, event) -> None:
         if not self.visible_enabled:

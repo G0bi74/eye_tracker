@@ -1,4 +1,4 @@
-"""3D head pose estimation (OpenCV solvePnP), camera mount compensation, and iris gaze geometry.
+"""3D head pose estimation (MediaPipe 4x4 matrix & OpenCV solvePnP), mount compensation, and iris gaze geometry.
 
 Coordinate convention (unified with ``app/core/models.py``):
 - OpenCV camera frame: ``+X_c`` right in image, ``+Y_c`` down in image, ``+Z_c`` away from camera.
@@ -65,6 +65,20 @@ BLINK_BLENDSHAPE_THRESHOLD: float = 0.45
 BLINK_EAR_THRESHOLD: float = 0.18
 EYE_GAZE_MAX_X_DEG: float = 35.0
 EYE_GAZE_MAX_Y_DEG: float = 25.0
+
+_GAZE_BLENDSHAPE_NAMES: tuple[str, ...] = (
+    "eyeLookInLeft",
+    "eyeLookOutLeft",
+    "eyeLookInRight",
+    "eyeLookOutRight",
+    "eyeLookUpLeft",
+    "eyeLookUpRight",
+    "eyeLookDownLeft",
+    "eyeLookDownRight",
+)
+
+# OpenGL (+X right, +Y up, -Z forward) <-> OpenCV (+X right, +Y down, +Z forward) axis flip
+_OPENGL_TO_OPENCV_FLIP: np.ndarray = np.diag([1.0, -1.0, -1.0])
 
 # Camera mount baseline offsets relative to screen center:
 # (x_offset_cm, y_offset_cm, yaw_offset_deg, pitch_offset_deg)
@@ -138,6 +152,46 @@ def rotation_matrix_to_euler(rot_mat: np.ndarray) -> tuple[float, float, float]:
     pitch_deg = -math.degrees(phi)
     roll_deg = math.degrees(psi)
     return (yaw_deg, pitch_deg, roll_deg)
+
+
+def decompose_facial_matrix(
+    matrix_4x4: Any,
+) -> Optional[tuple[float, float, float, float, float, float]]:
+    """Convert MediaPipe 4x4 facial transformation matrix (OpenGL) to unified 6DoF pose.
+
+    MediaPipe outputs a 4x4 homogeneous transform in OpenGL coordinates
+    (``+X`` right, ``+Y`` up, ``-Z`` into scene / depth). Converts to unified
+    ``(x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg)`` where ``+x`` right,
+    ``+y`` up, ``+z`` distance away from camera, ``+yaw`` turn right,
+    ``+pitch`` look up, ``+roll`` clockwise (right ear down).
+    Returns ``None`` if the input shape is invalid, non-finite, or degenerate.
+    """
+    if matrix_4x4 is None:
+        return None
+    try:
+        mat = np.asarray(matrix_4x4, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+
+    if mat.shape != (4, 4) or not np.all(np.isfinite(mat)):
+        return None
+
+    rot_gl = mat[:3, :3]
+    det = float(np.linalg.det(rot_gl))
+    if not math.isfinite(det) or abs(det - 1.0) > 0.25:
+        return None
+
+    rot_cv = _OPENGL_TO_OPENCV_FLIP @ rot_gl @ _OPENGL_TO_OPENCV_FLIP
+    yaw_deg, pitch_deg, roll_deg = rotation_matrix_to_euler(rot_cv)
+
+    x_cm = float(mat[0, 3])
+    y_cm = float(mat[1, 3])
+    z_cm = float(abs(mat[2, 3]))
+
+    if not all(math.isfinite(v) for v in (x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg)):
+        return None
+
+    return (x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg)
 
 
 def _extract_xy(point: Any) -> tuple[float, float]:
@@ -335,7 +389,14 @@ def _compute_single_eye_ratio(
     p_bottom: tuple[float, float],
     p_iris: tuple[float, float],
 ) -> tuple[tuple[float, float], float]:
-    """Compute head-roll-invariant normalized iris ratio ``(rx, ry)`` in ``[-1..1]`` and EAR."""
+    """Compute roll- and eyelid-droop-invariant iris ratio ``(rx, ry)`` in ``[-1..1]`` and EAR.
+
+    Both ``rx`` and ``ry`` are anchored to the rigid eye-corner midpoint ``(ch_x, ch_y)``
+    and normalized by rigid inter-canthal width ``eye_w`` (``0.5 * eye_w`` horizontally,
+    ``0.25 * eye_w`` vertically) so upper-eyelid droop during downward gaze never cancels
+    or distorts vertical eye displacement. ``ear = eye_h / eye_w`` is still computed for
+    blink detection.
+    """
     ux = p_right[0] - p_left[0]
     uy = p_right[1] - p_left[1]
     eye_w = math.hypot(ux, uy)
@@ -353,17 +414,12 @@ def _compute_single_eye_ratio(
 
     ch_x = 0.5 * (p_left[0] + p_right[0])
     ch_y = 0.5 * (p_left[1] + p_right[1])
-    cv_x = 0.5 * (p_top[0] + p_bottom[0])
-    cv_y = 0.5 * (p_top[1] + p_bottom[1])
 
     dx = (p_iris[0] - ch_x) * u_hat_x + (p_iris[1] - ch_y) * u_hat_y
-    rx = max(-1.0, min(1.0, dx / (0.5 * eye_w)))
+    dy = (p_iris[0] - ch_x) * v_hat_x + (p_iris[1] - ch_y) * v_hat_y
 
-    if eye_h > 1e-6:
-        dy = (p_iris[0] - cv_x) * v_hat_x + (p_iris[1] - cv_y) * v_hat_y
-        ry = max(-1.0, min(1.0, dy / (0.5 * eye_h)))
-    else:
-        ry = 0.0
+    rx = max(-1.0, min(1.0, dx / (0.5 * eye_w)))
+    ry = max(-1.0, min(1.0, dy / (0.25 * eye_w)))
 
     return ((float(rx), float(ry)), float(ear))
 
@@ -372,15 +428,16 @@ def compute_iris_gaze_features(
     landmarks_norm: Union[Mapping[int, Any], Sequence[Any], np.ndarray],
     blendshapes: Any = None,
 ) -> dict[str, Any]:
-    """Extract normalized iris ratios, blink state, and eye-in-head gaze angles from 478 landmarks.
+    """Extract normalized iris ratios, neural blendshape gaze, blink state, and eye gaze angles.
 
     Accepts ``landmarks_norm`` as a dict ``{idx: (x, y)}``, sequence of ``(x, y[, z])``,
     or MediaPipe ``NormalizedLandmark`` list. Returns:
-    - ``left_eye_ratio``: ``(rx, ry)`` in ``[-1..1]`` (``+x`` right, ``+y`` down)
-    - ``right_eye_ratio``: ``(rx, ry)`` in ``[-1..1]`` (``+x`` right, ``+y`` down)
+    - ``left_eye_ratio``, ``right_eye_ratio``: ``(rx, ry)`` in ``[-1..1]`` (``+x`` right, ``+y`` down)
     - ``left_ear``, ``right_ear``: Eye Aspect Ratios
     - ``is_blinking``: ``True`` if blink blendshape ``> 0.45`` or EAR ``< 0.18``
-    - ``eye_gaze_x_deg``, ``eye_gaze_y_deg``: estimated eye gaze angles (``+x`` right, ``+y`` down)
+    - ``blend_gaze_x``, ``blend_gaze_y``: neural gaze blendshape channels in ``[-1..1]``
+    - ``has_gaze_blendshapes``: whether ``eyeLook*`` blendshapes were available
+    - ``eye_gaze_x_deg``, ``eye_gaze_y_deg``: fused (or pure geometric) eye gaze angles (``+x`` right, ``+y`` down)
     - ``left_iris_norm``, ``right_iris_norm``: normalized iris center coordinates
     """
     required_left = (LEFT_EYE_OUTER, LEFT_EYE_INNER, LEFT_EYE_TOP, LEFT_EYE_BOTTOM, LEFT_IRIS_CENTER)
@@ -412,11 +469,42 @@ def compute_iris_gaze_features(
     blink_from_ear = avg_ear < BLINK_EAR_THRESHOLD
     is_blinking = bool(blink_from_blendshapes or blink_from_ear)
 
+    # Extract neural gaze blendshapes (eyeLook*) when available
+    raw_gaze_bs = {
+        name: _extract_blendshape_score(blendshapes, name) for name in _GAZE_BLENDSHAPE_NAMES
+    }
+    has_gaze_blendshapes = any(val is not None for val in raw_gaze_bs.values())
+
     avg_rx = 0.5 * (left_ratio[0] + right_ratio[0])
     avg_ry = 0.5 * (left_ratio[1] + right_ratio[1])
 
-    eye_gaze_x_deg = float(avg_rx * EYE_GAZE_MAX_X_DEG)
-    eye_gaze_y_deg = float(avg_ry * EYE_GAZE_MAX_Y_DEG)
+    geom_gaze_x_deg = float(avg_rx * EYE_GAZE_MAX_X_DEG)
+    geom_gaze_y_deg = float(avg_ry * EYE_GAZE_MAX_Y_DEG)
+
+    if has_gaze_blendshapes:
+        in_l = raw_gaze_bs["eyeLookInLeft"] or 0.0
+        out_l = raw_gaze_bs["eyeLookOutLeft"] or 0.0
+        in_r = raw_gaze_bs["eyeLookInRight"] or 0.0
+        out_r = raw_gaze_bs["eyeLookOutRight"] or 0.0
+        up_l = raw_gaze_bs["eyeLookUpLeft"] or 0.0
+        up_r = raw_gaze_bs["eyeLookUpRight"] or 0.0
+        down_l = raw_gaze_bs["eyeLookDownLeft"] or 0.0
+        down_r = raw_gaze_bs["eyeLookDownRight"] or 0.0
+
+        blend_gaze_x = max(-1.0, min(1.0, 0.5 * ((in_r - out_r) + (out_l - in_l))))
+        blend_gaze_y = max(-1.0, min(1.0, 0.5 * ((down_l - up_l) + (down_r - up_r))))
+
+        eye_gaze_x_deg = float(
+            0.60 * geom_gaze_x_deg + 0.40 * blend_gaze_x * EYE_GAZE_MAX_X_DEG
+        )
+        eye_gaze_y_deg = float(
+            0.35 * geom_gaze_y_deg + 0.65 * blend_gaze_y * EYE_GAZE_MAX_Y_DEG
+        )
+    else:
+        blend_gaze_x = 0.0
+        blend_gaze_y = 0.0
+        eye_gaze_x_deg = geom_gaze_x_deg
+        eye_gaze_y_deg = geom_gaze_y_deg
 
     return {
         "left_eye_ratio": left_ratio,
@@ -424,6 +512,9 @@ def compute_iris_gaze_features(
         "left_ear": float(left_ear),
         "right_ear": float(right_ear),
         "is_blinking": is_blinking,
+        "blend_gaze_x": float(blend_gaze_x),
+        "blend_gaze_y": float(blend_gaze_y),
+        "has_gaze_blendshapes": bool(has_gaze_blendshapes),
         "eye_gaze_x_deg": eye_gaze_x_deg,
         "eye_gaze_y_deg": eye_gaze_y_deg,
         "left_iris_norm": (float(l_iris[0]), float(l_iris[1])),

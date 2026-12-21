@@ -24,6 +24,8 @@ from app.core.head_pose_math import (
     apply_camera_mount_compensation,
     build_camera_matrix,
     compute_iris_gaze_features,
+    decompose_facial_matrix,
+    euler_to_rotation_matrix,
     solve_head_pose_pnp,
 )
 from app.core.models import Pose6DoF
@@ -230,14 +232,14 @@ class TestIrisGazeFeatures(unittest.TestCase):
         self.assertAlmostEqual(left["left_eye_ratio"][0], -0.5, places=6)
         self.assertLess(left["eye_gaze_x_deg"], 0.0)
 
-        # Look down (+y) -> positive ratio and positive eye_gaze_y_deg
+        # Look down (+y) -> positive ratio (0.010 / (0.25 * 0.10) = 0.4) and positive eye_gaze_y_deg
         down = compute_iris_gaze_features(_make_synthetic_eye_landmarks(dy_left=0.010, dy_right=0.010))
-        self.assertAlmostEqual(down["left_eye_ratio"][1], 0.5, places=6)
+        self.assertAlmostEqual(down["left_eye_ratio"][1], 0.4, places=6)
         self.assertGreater(down["eye_gaze_y_deg"], 0.0)
 
-        # Look up (-y) -> negative ratio and negative eye_gaze_y_deg
+        # Look up (-y) -> negative ratio (-0.4) and negative eye_gaze_y_deg
         up = compute_iris_gaze_features(_make_synthetic_eye_landmarks(dy_left=-0.010, dy_right=-0.010))
-        self.assertAlmostEqual(up["left_eye_ratio"][1], -0.5, places=6)
+        self.assertAlmostEqual(up["left_eye_ratio"][1], -0.4, places=6)
         self.assertLess(up["eye_gaze_y_deg"], 0.0)
 
         # Roll invariance: rotating whole head/eyes by +20 deg preserves eye_ratio
@@ -245,9 +247,77 @@ class TestIrisGazeFeatures(unittest.TestCase):
             _make_synthetic_eye_landmarks(dx_left=0.025, dy_left=0.010, dx_right=0.025, dy_right=0.010, roll_deg=20.0)
         )
         self.assertAlmostEqual(rolled["left_eye_ratio"][0], 0.5, delta=1e-4)
-        self.assertAlmostEqual(rolled["left_eye_ratio"][1], 0.5, delta=1e-4)
+        self.assertAlmostEqual(rolled["left_eye_ratio"][1], 0.4, delta=1e-4)
         self.assertAlmostEqual(rolled["right_eye_ratio"][0], 0.5, delta=1e-4)
-        self.assertAlmostEqual(rolled["right_eye_ratio"][1], 0.5, delta=1e-4)
+        self.assertAlmostEqual(rolled["right_eye_ratio"][1], 0.4, delta=1e-4)
+
+    def test_eyelid_droop_invariance_on_y_axis(self) -> None:
+        """Lowering upper eyelid (p_top) with fixed iris & eye corners must NOT alter ry."""
+        open_lms = _make_synthetic_eye_landmarks(dy_left=0.010, dy_right=0.010, half_height=0.020)
+        drooped_lms = dict(open_lms)
+        # Drop upper eyelids substantially (from y=0.380 down to y=0.398), keeping corners & iris fixed
+        drooped_lms[LEFT_EYE_TOP] = (0.35, 0.398)
+        drooped_lms[RIGHT_EYE_TOP] = (0.65, 0.398)
+
+        feats_open = compute_iris_gaze_features(open_lms)
+        feats_droop = compute_iris_gaze_features(drooped_lms)
+
+        self.assertFalse(feats_droop["is_blinking"])
+        self.assertAlmostEqual(feats_droop["left_eye_ratio"][1], feats_open["left_eye_ratio"][1], places=6)
+        self.assertAlmostEqual(feats_droop["right_eye_ratio"][1], feats_open["right_eye_ratio"][1], places=6)
+        self.assertAlmostEqual(feats_droop["left_eye_ratio"][1], 0.4, places=6)
+        self.assertAlmostEqual(feats_droop["eye_gaze_y_deg"], feats_open["eye_gaze_y_deg"], places=6)
+        self.assertGreater(feats_droop["eye_gaze_y_deg"], 0.0)
+
+        # Moving iris further down under the same drooped eyelid produces a clearly larger +ry
+        drooped_lower = dict(drooped_lms)
+        drooped_lower[LEFT_IRIS_CENTER] = (0.35, 0.40 + 0.015)
+        drooped_lower[RIGHT_IRIS_CENTER] = (0.65, 0.40 + 0.015)
+        feats_lower = compute_iris_gaze_features(drooped_lower)
+        self.assertGreater(feats_lower["left_eye_ratio"][1], feats_droop["left_eye_ratio"][1])
+        self.assertGreater(feats_lower["eye_gaze_y_deg"], feats_droop["eye_gaze_y_deg"])
+
+    def test_gaze_blendshape_fusion_signs_and_weights(self) -> None:
+        neutral_lms = _make_synthetic_eye_landmarks()
+
+        no_bs = compute_iris_gaze_features(neutral_lms, blendshapes=None)
+        self.assertFalse(no_bs["has_gaze_blendshapes"])
+        self.assertEqual(no_bs["blend_gaze_x"], 0.0)
+        self.assertEqual(no_bs["blend_gaze_y"], 0.0)
+
+        # Looking right: eyeLookInRight + eyeLookOutLeft -> +blend_gaze_x, +eye_gaze_x_deg
+        bs_right = compute_iris_gaze_features(
+            neutral_lms,
+            blendshapes={"eyeLookInRight": 0.8, "eyeLookOutLeft": 0.8},
+        )
+        self.assertTrue(bs_right["has_gaze_blendshapes"])
+        self.assertAlmostEqual(bs_right["blend_gaze_x"], 0.8, places=6)
+        self.assertAlmostEqual(bs_right["blend_gaze_y"], 0.0, places=6)
+        self.assertAlmostEqual(bs_right["eye_gaze_x_deg"], 0.40 * 0.8 * 35.0, places=6)
+
+        # Looking left: eyeLookOutRight + eyeLookInLeft -> -blend_gaze_x, -eye_gaze_x_deg
+        bs_left = compute_iris_gaze_features(
+            neutral_lms,
+            blendshapes={"eyeLookOutRight": 0.6, "eyeLookInLeft": 0.6},
+        )
+        self.assertAlmostEqual(bs_left["blend_gaze_x"], -0.6, places=6)
+        self.assertLess(bs_left["eye_gaze_x_deg"], 0.0)
+
+        # Looking down: eyeLookDownLeft + eyeLookDownRight -> +blend_gaze_y, +eye_gaze_y_deg (65% weight)
+        bs_down = compute_iris_gaze_features(
+            neutral_lms,
+            blendshapes={"eyeLookDownLeft": 0.8, "eyeLookDownRight": 0.8},
+        )
+        self.assertAlmostEqual(bs_down["blend_gaze_y"], 0.8, places=6)
+        self.assertAlmostEqual(bs_down["eye_gaze_y_deg"], 0.65 * 0.8 * 25.0, places=6)
+
+        # Looking up: eyeLookUpLeft + eyeLookUpRight -> -blend_gaze_y, -eye_gaze_y_deg
+        bs_up = compute_iris_gaze_features(
+            neutral_lms,
+            blendshapes={"eyeLookUpLeft": 0.7, "eyeLookUpRight": 0.7},
+        )
+        self.assertAlmostEqual(bs_up["blend_gaze_y"], -0.7, places=6)
+        self.assertLess(bs_up["eye_gaze_y_deg"], 0.0)
 
     def test_blink_detection_blendshapes_and_ear_fallback(self) -> None:
         open_lms = _make_synthetic_eye_landmarks(half_height=0.020)
@@ -277,6 +347,47 @@ class TestIrisGazeFeatures(unittest.TestCase):
         blink_ear = compute_iris_gaze_features(closed_lms, blendshapes=None)
         self.assertTrue(blink_ear["is_blinking"])
         self.assertLess(blink_ear["left_ear"], 0.18)
+
+
+class TestDecomposeFacialMatrix(unittest.TestCase):
+    def test_recovers_all_6dof_axes_and_signs(self) -> None:
+        flip = np.diag([1.0, -1.0, -1.0])
+        cases = [
+            (0.0, 0.0, 55.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 55.0, 25.0, 0.0, 0.0),
+            (0.0, 0.0, 55.0, -25.0, 0.0, 0.0),
+            (0.0, 0.0, 55.0, 0.0, 20.0, 0.0),
+            (0.0, 0.0, 55.0, 0.0, -20.0, 0.0),
+            (0.0, 0.0, 55.0, 0.0, 0.0, 15.0),
+            (0.0, 0.0, 55.0, 0.0, 0.0, -15.0),
+            (4.5, -3.2, 62.0, 18.0, -12.0, 9.5),
+        ]
+        for tx, ty, tz, tyaw, tpitch, troll in cases:
+            with self.subTest(pose=(tx, ty, tz, tyaw, tpitch, troll)):
+                rot_cv = euler_to_rotation_matrix(tyaw, tpitch, troll)
+                rot_gl = flip @ rot_cv @ flip
+                mat = np.eye(4, dtype=np.float64)
+                mat[:3, :3] = rot_gl
+                mat[:3, 3] = [tx, ty, -tz]
+
+                res = decompose_facial_matrix(mat)
+                self.assertIsNotNone(res)
+                x, y, z, yaw, pitch, roll = res  # type: ignore[misc]
+                self.assertAlmostEqual(x, tx, places=6)
+                self.assertAlmostEqual(y, ty, places=6)
+                self.assertAlmostEqual(z, tz, places=6)
+                self.assertAlmostEqual(yaw, tyaw, places=6)
+                self.assertAlmostEqual(pitch, tpitch, places=6)
+                self.assertAlmostEqual(roll, troll, places=6)
+
+    def test_rejects_invalid_matrices(self) -> None:
+        self.assertIsNone(decompose_facial_matrix(None))
+        self.assertIsNone(decompose_facial_matrix(np.eye(3)))
+        nan_mat = np.eye(4)
+        nan_mat[0, 3] = math.nan
+        self.assertIsNone(decompose_facial_matrix(nan_mat))
+        zero_mat = np.zeros((4, 4))
+        self.assertIsNone(decompose_facial_matrix(zero_mat))
 
 
 if __name__ == "__main__":

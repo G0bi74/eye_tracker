@@ -18,7 +18,7 @@ import numpy as np
 
 from app.core.head_pose_math import (
     compute_iris_gaze_features,
-    rotation_matrix_to_euler,
+    decompose_facial_matrix,
     solve_head_pose_pnp,
 )
 from app.core.models import Point2D, Point2DF, Pose6DoF, Rect
@@ -89,26 +89,6 @@ def _extract_contours(
     return contours
 
 
-def _pose_from_facial_matrix(
-    matrix_4x4: Any,
-) -> Optional[tuple[float, float, float, float, float, float]]:
-    """Convert MediaPipe 4x4 facial transformation matrix (OpenGL camera coords) to unified 6DoF."""
-    try:
-        mat = np.asarray(matrix_4x4, dtype=np.float64)
-        if mat.shape != (4, 4) or not np.all(np.isfinite(mat)):
-            return None
-        # Convert OpenGL (+X right, +Y up, -Z away) -> OpenCV (+X right, +Y down, +Z away)
-        flip = np.diag([1.0, -1.0, -1.0])
-        rot_cv = flip @ mat[:3, :3] @ flip
-        yaw_deg, pitch_deg, roll_deg = rotation_matrix_to_euler(rot_cv)
-        x_cm = float(mat[0, 3])
-        y_cm = float(mat[1, 3])
-        z_cm = float(-mat[2, 3]) if float(mat[2, 3]) < 0.0 else float(mat[2, 3])
-        return (x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg)
-    except Exception:
-        return None
-
-
 class MediaPipeLandmarkTracker(BaseTracker):
     """478-landmark 3D head-pose (``solvePnP``) and iris gaze tracker using MediaPipe Tasks."""
 
@@ -168,6 +148,7 @@ class MediaPipeLandmarkTracker(BaseTracker):
         self.missed_frames: int = 0
         self._last_pose: Optional[Pose6DoF] = None
         self._last_valid_eye_gaze: tuple[float, float] = (0.0, 0.0)
+        self._last_valid_blend_gaze: tuple[float, float] = (0.0, 0.0)
         self._last_valid_left_ratio: tuple[float, float] = (0.0, 0.0)
         self._last_valid_right_ratio: tuple[float, float] = (0.0, 0.0)
         self._has_valid_eye_state: bool = False
@@ -180,6 +161,7 @@ class MediaPipeLandmarkTracker(BaseTracker):
         self.missed_frames = 0
         self._last_pose = None
         self._last_valid_eye_gaze = (0.0, 0.0)
+        self._last_valid_blend_gaze = (0.0, 0.0)
         self._last_valid_left_ratio = (0.0, 0.0)
         self._last_valid_right_ratio = (0.0, 0.0)
         self._has_valid_eye_state = False
@@ -282,24 +264,25 @@ class MediaPipeLandmarkTracker(BaseTracker):
             (float(lm.x) * float(w), float(lm.y) * float(h)) for lm in lm_list
         ]
 
-        # 1. True 6DoF head pose via OpenCV solvePnP (with facial matrix fallback)
-        head_pose_source = "solvepnp"
-        try:
-            x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg = solve_head_pose_pnp(
-                landmarks_px, w, h, fov_deg=self.fov_deg
-            )
-        except Exception:
-            matrices = getattr(result, "facial_transformation_matrixes", None)
-            fallback = _pose_from_facial_matrix(matrices[0]) if matrices else None
-            if fallback is not None:
-                x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg = fallback
-                head_pose_source = "mediapipe_matrix"
-            else:
+        # 1. Primary 6DoF head pose from full 468-pt MediaPipe 3D transform matrix,
+        #    falling back automatically to 8-pt OpenCV solvePnP if absent/invalid.
+        matrices = getattr(result, "facial_transformation_matrixes", None)
+        decomposed = decompose_facial_matrix(matrices[0]) if matrices else None
+        if decomposed is not None:
+            x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg = decomposed
+            head_pose_source = "mediapipe_matrix"
+        else:
+            head_pose_source = "solvepnp"
+            try:
+                x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg = solve_head_pose_pnp(
+                    landmarks_px, w, h, fov_deg=self.fov_deg
+                )
+            except Exception:
                 x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg = (
                     0.0, 0.0, 55.0, 0.0, 0.0, 0.0
                 )
 
-        # 2. Iris gaze features & blink-hold protection
+        # 2. Iris gaze features, neural blendshape gaze, & blink-hold protection
         blendshapes_all = getattr(result, "face_blendshapes", None)
         blendshapes = blendshapes_all[0] if blendshapes_all else None
 
@@ -312,6 +295,8 @@ class MediaPipeLandmarkTracker(BaseTracker):
         is_blinking = False
         eye_gaze_x = 0.0
         eye_gaze_y = 0.0
+        blend_gaze_x = 0.0
+        blend_gaze_y = 0.0
 
         try:
             iris_feats = compute_iris_gaze_features(lm_list, blendshapes=blendshapes)
@@ -325,17 +310,21 @@ class MediaPipeLandmarkTracker(BaseTracker):
             right_pupil = (int(round(right_iris_center[0])), int(round(right_iris_center[1])))
 
             if is_blinking and self._has_valid_eye_state:
-                # Blink hold: freeze eye gaze and iris ratios to prevent jump during blinks
+                # Blink hold: freeze eye gaze, blendshape gaze, and iris ratios during blinks
                 eye_gaze_x, eye_gaze_y = self._last_valid_eye_gaze
+                blend_gaze_x, blend_gaze_y = self._last_valid_blend_gaze
                 left_eye_ratio = self._last_valid_left_ratio
                 right_eye_ratio = self._last_valid_right_ratio
             else:
                 eye_gaze_x = float(iris_feats["eye_gaze_x_deg"])
                 eye_gaze_y = float(iris_feats["eye_gaze_y_deg"])
+                blend_gaze_x = float(iris_feats.get("blend_gaze_x", 0.0))
+                blend_gaze_y = float(iris_feats.get("blend_gaze_y", 0.0))
                 left_eye_ratio = iris_feats["left_eye_ratio"]
                 right_eye_ratio = iris_feats["right_eye_ratio"]
                 if not is_blinking:
                     self._last_valid_eye_gaze = (eye_gaze_x, eye_gaze_y)
+                    self._last_valid_blend_gaze = (blend_gaze_x, blend_gaze_y)
                     self._last_valid_left_ratio = left_eye_ratio
                     self._last_valid_right_ratio = right_eye_ratio
                     self._has_valid_eye_state = True
@@ -343,6 +332,7 @@ class MediaPipeLandmarkTracker(BaseTracker):
             # Graceful fallback if model outputs < 478 landmarks without iris centers
             if self._has_valid_eye_state:
                 eye_gaze_x, eye_gaze_y = self._last_valid_eye_gaze
+                blend_gaze_x, blend_gaze_y = self._last_valid_blend_gaze
                 left_eye_ratio = self._last_valid_left_ratio
                 right_eye_ratio = self._last_valid_right_ratio
 
@@ -383,6 +373,10 @@ class MediaPipeLandmarkTracker(BaseTracker):
             tracker_name=self.name,
             mesh_contours=mesh_contours,
             processing_ms=float(elapsed_ms),
+            eye_gaze_x=float(eye_gaze_x),
+            eye_gaze_y=float(eye_gaze_y),
+            blend_gaze_x=float(blend_gaze_x),
+            blend_gaze_y=float(blend_gaze_y),
         )
         self._last_pose = pose.copy()
         return pose
