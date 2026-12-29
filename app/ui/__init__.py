@@ -9,6 +9,7 @@ from app.ui.calibration_wizard import (
 )
 from app.ui.gaze_overlay import GazeOverlayWindow
 from app.ui.main_window import BeamEyeTrackerApp
+from app.ui.smart_blur_overlay import SmartBlurOverlayWindow
 from app.ui.widgets import HeadOrientationGizmo, VideoPreviewWidget
 
 __all__ = [
@@ -17,6 +18,7 @@ __all__ = [
     "GazeDotCanvas",
     "GazeOverlayWindow",
     "HeadOrientationGizmo",
+    "SmartBlurOverlayWindow",
     "VideoPreviewWidget",
     "calibration_accuracy_pct",
     "calibration_model_label",

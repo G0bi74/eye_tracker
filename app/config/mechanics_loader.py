@@ -104,6 +104,11 @@ class MechanicsConfig:
             self.gaze_overlay_color_blue,
         )
 
+    @property
+    def privacy_dim_intensity(self) -> float:
+        """SmartBlur dim opacity ``[0.1..0.95]`` derived from ``dim_intensity`` percentage."""
+        return max(0.1, min(0.95, float(self.dim_intensity) / 100.0))
+
 
 def _coerce_value(raw: Any, target_type: type, default: Any) -> Any:
     if target_type is bool:

@@ -20,3 +20,27 @@ Gałąź `main` pozostała na w pełni przetestowanym stanie po Etapie 3 (`b7e76
 - [ ] W **`FEATURES → Nakładka Wzroku`** kliknij wybór koloru RGB — sprawdź, że kolor bańki zmienia się na żywo i utrzymuje po restarcie.
 - [ ] Włącz **`Ukryj nakładkę w OBS / przechwytywaniu ekranu (Windows)`**, otwórz OBS (lub udostępnianie ekranu Discord / Win+Shift+S) i potwierdź, że widzisz bańkę na swoim monitorze, ale **nie widać jej na przechwyconym obrazie**.
 - [ ] Odznacz checkbox i potwierdź, że bańka wraca na przechwytywany obraz.
+
+---
+
+## Etap 4B — Mouse Gaze Warp, SmartBlur, język PL/EN i budowanie `.exe`
+
+### 3. Mouse Gaze Warp (`FEATURES → Produktywność i Prywatność`)
+- [ ] Zaznacz **`Mouse Gaze Warp`** (upewnij się, że masz zapisaną kalibrację wzroku).
+- [ ] Nie dotykaj myszy — potwierdź, że kursor **sam nie ucieka** podczas rozglądania się po ekranie.
+- [ ] Spojrzyj w przeciwny róg ekranu (> 180 px od kursora) i lekko porusz myszką — kursor powinien przeskoczyć w miejsce wzroku.
+- [ ] Przy drobnych ruchach blisko kursora (< `Min. dystans skoku`) kursor powinien poruszać się normalnie bez przeszkadzania w klikaniu.
+- [ ] Sprawdź działanie suwaków **`Min. dystans skoku`** (`40–600 px`) i **`Cooldown`** (`0.1–3.0 s`) oraz natychmiastowe wyłączenie po odznaczeniu checkboxa lub pauzie (`F11`).
+
+### 4. SmartBlur — Ochrona prywatności (`FEATURES → Produktywność i Prywatność`)
+- [ ] Zaznacz **`SmartBlur — Ochrona prywatności`** i patrz w ekran — ekran powinien pozostać w pełni przejrzysty.
+- [ ] Odwróć głowę w bok (> `32°`) lub odejdź od biurka na > `1.2 s` — po opóźnieniu ekran powinien płynnie przyciemnić się z napisem `SmartBlur — Ochrona prywatności`.
+- [ ] Spójrz z powrotem w monitor — zasłona powinna natychmiast i płynnie zniknąć.
+- [ ] Potwierdź, że zasłona przepuszcza kliknięcia, natychmiast znika przy odznaczeniu checkboxa, pauzie (`F11`) lub zamknięciu aplikacji, a suwaki (`Opóźnienie`, `Przyciemnienie`, `Kąt odwrócenia`) działają na żywo.
+
+### 5. Przełącznik języka PL / EN (`GENERAL → Ogólne`)
+- [ ] Zmień język w **`GENERAL → Ogólne`** z `Polski (PL)` na `English (EN)` i z powrotem — sprawdź, że zakładki, przyciski, nagłówki grup, menu zasobnika i baner SmartBlur przełączają się na żywo bez restartu oraz że wybór zapisuje się po ponownym uruchomieniu.
+
+### 6. Budowanie samodzielnego `.exe` (opcjonalnie)
+- [ ] Jeśli chcesz przetestować paczkę `.exe`: zainstaluj `pip install pyinstaller` i uruchom `python scripts/build_exe.py --onedir` (lub `--onefile`), a następnie sprawdź uruchomienie z `dist/BeamEyeTrackerClone/`.
+

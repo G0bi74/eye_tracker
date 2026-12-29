@@ -39,6 +39,7 @@ from app.core.models import (
     Pose6DoF,
     TrackingFrame,
 )
+from app.core.privacy import SmartBlurController
 
 __all__ = [
     "CALIBRATION_TARGETS_5PT",
@@ -52,6 +53,7 @@ __all__ = [
     "OneEuroFilter",
     "Pose6DoF",
     "PoseFilterBank",
+    "SmartBlurController",
     "TrackingFrame",
     "VALID_CALIBRATION_MODELS",
     "VALID_CALIBRATION_MODES",

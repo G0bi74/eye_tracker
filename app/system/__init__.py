@@ -1,4 +1,4 @@
-"""OS integration utilities (Windows global hotkeys)."""
+"""OS integration utilities (Windows global hotkeys and Mouse Gaze Warp)."""
 
 from app.system.global_hotkeys import (
     MOD_ALT,
@@ -10,6 +10,7 @@ from app.system.global_hotkeys import (
     GlobalHotkeyManager,
     parse_hotkey_string,
 )
+from app.system.mouse_warp import MouseGazeWarper
 
 __all__ = [
     "GlobalHotkeyManager",
@@ -18,6 +19,7 @@ __all__ = [
     "MOD_NOREPEAT",
     "MOD_SHIFT",
     "MOD_WIN",
+    "MouseGazeWarper",
     "WM_HOTKEY",
     "parse_hotkey_string",
 ]

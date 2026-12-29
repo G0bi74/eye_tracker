@@ -11,6 +11,7 @@ system tray integration.
 from __future__ import annotations
 
 import os
+import time
 from typing import Optional
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Slot
@@ -51,9 +52,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.config.i18n import tr
 from app.config.mechanics_loader import MechanicsConfig, load_mechanics
 from app.config.settings_store import (
     SIXDOF_AXES,
+    VALID_LANGUAGES,
     VALID_PERFORMANCE_PROFILES,
     VALID_TRACKER_BACKENDS,
     AppSettings,
@@ -63,9 +66,11 @@ from app.config.settings_store import (
 )
 from app.core.calibration_math import apply_gaze_calibration
 from app.core.models import CalibrationProfile, Pose6DoF
+from app.core.privacy import SmartBlurController
 from app.outputs.freetrack_shm import FreeTrackBroadcaster
 from app.outputs.opentrack_udp import OpenTrackBroadcaster
 from app.system.global_hotkeys import GlobalHotkeyManager
+from app.system.mouse_warp import MouseGazeWarper
 from app.tracking.camera_worker import CameraWorker, tracker_display_label
 from app.ui.calibration_wizard import (
     CalibrationWizard,
@@ -74,6 +79,7 @@ from app.ui.calibration_wizard import (
     calibration_quality_label,
 )
 from app.ui.gaze_overlay import GazeOverlayWindow
+from app.ui.smart_blur_overlay import SmartBlurOverlayWindow
 from app.ui.widgets import HeadOrientationGizmo, VideoPreviewWidget
 
 
@@ -171,6 +177,25 @@ class BeamEyeTrackerApp(QMainWindow):
             calibration_profile=self.settings.calibration,
             smoothing=self.settings.smoothing,
         )
+        self.smart_blur_controller: SmartBlurController = SmartBlurController(
+            enabled=(
+                self.settings.smart_blur_enabled and self.screenshot_path is None
+            ),
+            away_delay_sec=self.settings.smart_blur_delay_sec,
+            dim_intensity=self.settings.smart_blur_dim_intensity,
+            away_yaw_deg=self.settings.smart_blur_away_yaw_deg,
+        )
+        self.smart_blur_overlay: SmartBlurOverlayWindow = SmartBlurOverlayWindow(
+            screen_index=self.settings.overlay_screen_index,
+            banner_text=tr("smart_blur_banner", self.settings.language),
+        )
+        self.mouse_warper: MouseGazeWarper = MouseGazeWarper(
+            enabled=(
+                self.settings.mouse_warp_enabled and self.screenshot_path is None
+            ),
+            min_warp_distance_px=float(self.settings.mouse_warp_min_distance_px),
+            cooldown_sec=self.settings.mouse_warp_cooldown_sec,
+        )
 
         # Runtime UI State
         self.is_tracking_paused: bool = False
@@ -195,13 +220,18 @@ class BeamEyeTrackerApp(QMainWindow):
             str, tuple[QCheckBox, QDoubleSpinBox, QCheckBox]
         ] = {}
         self.tray_icon: Optional[QSystemTrayIcon] = None
+        self.act_tray_show: Optional[QAction] = None
+        self.act_tray_rec6: Optional[QAction] = None
+        self.act_tray_rec_gaze: Optional[QAction] = None
         self.act_tray_pause: Optional[QAction] = None
         self.act_tray_overlay: Optional[QAction] = None
+        self.act_tray_quit: Optional[QAction] = None
 
         self.apply_theme()
         self.init_ui()
         self.setup_hotkeys()
         self.setup_tray()
+        self.retranslate_ui()
         self._sync_calibration_badges()
         self._refresh_tracker_badge()
 
@@ -537,12 +567,13 @@ class BeamEyeTrackerApp(QMainWindow):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
-        grp_engine = QGroupBox("Silnik Śledzenia 3D (6DoF & Tęczówki)")
-        eng_layout = QHBoxLayout(grp_engine)
+        self.grp_engine = QGroupBox("Silnik Śledzenia 3D (6DoF & Tęczówki)")
+        eng_layout = QHBoxLayout(self.grp_engine)
         eng_layout.setContentsMargins(10, 10, 10, 10)
         eng_layout.setSpacing(8)
 
-        eng_layout.addWidget(QLabel("Backend AI:"))
+        self.lbl_engine = QLabel("Backend AI:")
+        eng_layout.addWidget(self.lbl_engine)
         self.cb_tracker_backend = QComboBox()
         self.cb_tracker_backend.addItem("MediaPipe 3D (Zalecany)", "mediapipe")
         self.cb_tracker_backend.addItem("Haar (Zapasowy)", "haar")
@@ -553,10 +584,10 @@ class BeamEyeTrackerApp(QMainWindow):
             self.on_tracker_backend_selected
         )
         eng_layout.addWidget(self.cb_tracker_backend, 1)
-        layout.addWidget(grp_engine)
+        layout.addWidget(self.grp_engine)
 
-        grp_calib = QGroupBox("Kalibracja Wzroku i Pozycji")
-        calib_layout = QVBoxLayout(grp_calib)
+        self.grp_calib = QGroupBox("Kalibracja Wzroku i Pozycji")
+        calib_layout = QVBoxLayout(self.grp_calib)
         calib_layout.setContentsMargins(10, 10, 10, 10)
         calib_layout.setSpacing(8)
 
@@ -570,7 +601,8 @@ class BeamEyeTrackerApp(QMainWindow):
         calib_grid.setVerticalSpacing(6)
         calib_grid.setColumnStretch(1, 1)
 
-        calib_grid.addWidget(QLabel("Tryb:"), 0, 0)
+        self.lbl_calib_mode = QLabel("Tryb:")
+        calib_grid.addWidget(self.lbl_calib_mode, 0, 0)
         self.cb_calib_points = QComboBox()
         self.cb_calib_points.addItem("9 punktów (Wysoka precyzja)", 9)
         self.cb_calib_points.addItem("5 punktów (Szybka)", 5)
@@ -582,7 +614,8 @@ class BeamEyeTrackerApp(QMainWindow):
         )
         calib_grid.addWidget(self.cb_calib_points, 0, 1)
 
-        calib_grid.addWidget(QLabel("Monitor:"), 1, 0)
+        self.lbl_calib_monitor = QLabel("Monitor:")
+        calib_grid.addWidget(self.lbl_calib_monitor, 1, 0)
         self.cb_calib_screen = QComboBox()
         self._populate_screen_combo(self.cb_calib_screen)
         self.cb_calib_screen.currentIndexChanged.connect(
@@ -596,10 +629,10 @@ class BeamEyeTrackerApp(QMainWindow):
         self.btn_start_calib.clicked.connect(self.open_calibration_wizard)
         calib_layout.addWidget(self.btn_start_calib)
 
-        layout.addWidget(grp_calib)
+        layout.addWidget(self.grp_calib)
 
-        grp_gizmo = QGroupBox("Orientacja Głowy (6DoF Live)")
-        gizmo_layout = QHBoxLayout(grp_gizmo)
+        self.grp_gizmo = QGroupBox("Orientacja Głowy (6DoF Live)")
+        gizmo_layout = QHBoxLayout(self.grp_gizmo)
         gizmo_layout.setContentsMargins(10, 10, 10, 10)
 
         self.gizmo = HeadOrientationGizmo()
@@ -614,7 +647,7 @@ class BeamEyeTrackerApp(QMainWindow):
         )
         gizmo_layout.addWidget(self.lbl_telemetry, 1)
 
-        layout.addWidget(grp_gizmo)
+        layout.addWidget(self.grp_gizmo)
         layout.addStretch()
 
         scroll.setWidget(content)
@@ -625,10 +658,11 @@ class BeamEyeTrackerApp(QMainWindow):
         layout = QVBoxLayout(w)
         layout.setSpacing(12)
 
-        grp = QGroupBox("Ustawienia Urządzenia Kamery")
-        g_layout = QVBoxLayout(grp)
+        self.grp_camera = QGroupBox("Ustawienia Urządzenia Kamery")
+        g_layout = QVBoxLayout(self.grp_camera)
 
-        g_layout.addWidget(QLabel("Wybór Urządzenia Wideo:"))
+        self.lbl_camera_select = QLabel("Wybór Urządzenia Wideo:")
+        g_layout.addWidget(self.lbl_camera_select)
         self.cb_cameras = QComboBox()
         if self.force_sim_mode:
             self.cb_cameras.addItem("Tryb symulacji (--sim)", -1)
@@ -641,11 +675,12 @@ class BeamEyeTrackerApp(QMainWindow):
         self.cb_cameras.currentIndexChanged.connect(self.on_camera_selected)
         g_layout.addWidget(self.cb_cameras)
 
-        btn_refresh_cams = QPushButton("Odśwież Listę Kamer")
-        btn_refresh_cams.clicked.connect(self.request_camera_refresh)
-        g_layout.addWidget(btn_refresh_cams)
+        self.btn_refresh_cams = QPushButton("Odśwież Listę Kamer")
+        self.btn_refresh_cams.clicked.connect(self.request_camera_refresh)
+        g_layout.addWidget(self.btn_refresh_cams)
 
-        g_layout.addWidget(QLabel("Rozdzielczość / Częstotliwość (FPS):"))
+        self.lbl_target_fps = QLabel("Rozdzielczość / Częstotliwość (FPS):")
+        g_layout.addWidget(self.lbl_target_fps)
         self.cb_fps = QComboBox()
         self.cb_fps.addItem("60 FPS (Zalecane)", 60)
         self.cb_fps.addItem("30 FPS (Standard)", 30)
@@ -657,7 +692,8 @@ class BeamEyeTrackerApp(QMainWindow):
         self.cb_fps.currentIndexChanged.connect(self.on_fps_changed)
         g_layout.addWidget(self.cb_fps)
 
-        g_layout.addWidget(QLabel("Pozycja Kamery:"))
+        self.lbl_camera_pos = QLabel("Pozycja Kamery:")
+        g_layout.addWidget(self.lbl_camera_pos)
         self.cb_cam_pos = QComboBox()
         self.cb_cam_pos.addItem("Na górze monitora (Góra / Top)", "top")
         self.cb_cam_pos.addItem("Na dole monitora (Dół / Bottom)", "bottom")
@@ -669,7 +705,8 @@ class BeamEyeTrackerApp(QMainWindow):
         self.cb_cam_pos.currentIndexChanged.connect(self.on_camera_position_changed)
         g_layout.addWidget(self.cb_cam_pos)
 
-        g_layout.addWidget(QLabel("Kąt nachylenia kamery (Tilt):"))
+        self.lbl_camera_tilt = QLabel("Kąt nachylenia kamery (Tilt):")
+        g_layout.addWidget(self.lbl_camera_tilt)
         self.sld_tilt = QSlider(Qt.Horizontal)
         self.sld_tilt.setRange(-30, 30)
         self.sld_tilt.setValue(int(round(self.settings.camera_tilt_deg)))
@@ -692,7 +729,7 @@ class BeamEyeTrackerApp(QMainWindow):
         self.chk_test_mode.toggled.connect(self.on_test_mode_toggled)
         g_layout.addWidget(self.chk_test_mode)
 
-        layout.addWidget(grp)
+        layout.addWidget(self.grp_camera)
         layout.addStretch()
         return w
 
@@ -700,8 +737,8 @@ class BeamEyeTrackerApp(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
 
-        grp = QGroupBox("Opcje Aplikacji")
-        g_layout = QVBoxLayout(grp)
+        self.grp_general_app = QGroupBox("Ustawienia Aplikacji")
+        g_layout = QVBoxLayout(self.grp_general_app)
         g_layout.setSpacing(10)
 
         self.chk_tray = QCheckBox(
@@ -719,12 +756,18 @@ class BeamEyeTrackerApp(QMainWindow):
         tray_hint.setStyleSheet("color: #a1a1aa; font-size: 12px;")
         g_layout.addWidget(tray_hint)
 
-        g_layout.addWidget(QLabel("Język interfejsu:"))
-        cb_lang = QComboBox()
-        cb_lang.addItems(["Polski (Domyślny)", "English", "Deutsch", "Français"])
-        g_layout.addWidget(cb_lang)
+        self.lbl_language = QLabel("Język interfejsu:")
+        g_layout.addWidget(self.lbl_language)
+        self.cb_lang = QComboBox()
+        self.cb_lang.addItem("Polski (PL)", "pl")
+        self.cb_lang.addItem("English (EN)", "en")
+        lang_idx = self.cb_lang.findData(self.settings.language)
+        if lang_idx >= 0:
+            self.cb_lang.setCurrentIndex(lang_idx)
+        self.cb_lang.currentIndexChanged.connect(self.on_language_changed)
+        g_layout.addWidget(self.cb_lang)
 
-        layout.addWidget(grp)
+        layout.addWidget(self.grp_general_app)
         layout.addStretch()
         return w
 
@@ -732,18 +775,19 @@ class BeamEyeTrackerApp(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
 
-        grp = QGroupBox("Optymalizacja & AI")
-        g_layout = QVBoxLayout(grp)
+        self.grp_perf = QGroupBox("Wydajność i Opóźnienia")
+        g_layout = QVBoxLayout(self.grp_perf)
         g_layout.setSpacing(10)
 
         self.chk_low_lat = QCheckBox(
-            "Tryb ultraniskiego opóźnienia (Low Latency Mode)"
+            "Tryb niskich opóźnień (Low Latency)"
         )
         self.chk_low_lat.setChecked(self.settings.low_latency_mode)
         self.chk_low_lat.toggled.connect(self.on_low_latency_toggled)
         g_layout.addWidget(self.chk_low_lat)
 
-        g_layout.addWidget(QLabel("Profil obciążenia CPU AI:"))
+        self.lbl_perf_profile = QLabel("Profil wydajności:")
+        g_layout.addWidget(self.lbl_perf_profile)
         self.cb_perf = QComboBox()
         self.cb_perf.addItem("Eco (640×480, co 2. klatka — oszczędność CPU)", "eco")
         self.cb_perf.addItem("Zbalansowany (720p, 30 FPS)", "balanced")
@@ -756,7 +800,7 @@ class BeamEyeTrackerApp(QMainWindow):
         )
         g_layout.addWidget(self.cb_perf)
 
-        layout.addWidget(grp)
+        layout.addWidget(self.grp_perf)
         layout.addStretch()
         return w
 
@@ -764,8 +808,8 @@ class BeamEyeTrackerApp(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
 
-        grp = QGroupBox("Globalne Skróty Klawiszowe (Windows)")
-        v_layout = QVBoxLayout(grp)
+        self.grp_hotkeys = QGroupBox("Globalne Skróty Klawiszowe (Windows)")
+        v_layout = QVBoxLayout(self.grp_hotkeys)
         v_layout.setSpacing(10)
 
         g_layout = QGridLayout()
@@ -774,17 +818,20 @@ class BeamEyeTrackerApp(QMainWindow):
         g_layout.setColumnStretch(1, 1)
 
         hotkey_rows = (
-            ("recenter_6dof", "Wyśrodkowanie 6DoF:"),
-            ("recenter_gaze", "Wyśrodkowanie wzroku:"),
-            ("toggle_pause", "Pauza / Wznów:"),
-            ("toggle_overlay", "Nakładka wzroku:"),
+            ("recenter_6dof", "hk_recenter_6dof"),
+            ("recenter_gaze", "hk_recenter_gaze"),
+            ("toggle_pause", "hk_toggle_pause"),
+            ("toggle_overlay", "hk_toggle_overlay"),
         )
 
         self._hotkey_edits = {}
         self._hotkey_status_labels = {}
+        self._hotkey_caption_labels: dict[str, QLabel] = {}
 
-        for row, (action_id, caption) in enumerate(hotkey_rows):
-            g_layout.addWidget(QLabel(caption), row, 0)
+        for row, (action_id, i18n_key) in enumerate(hotkey_rows):
+            lbl_cap = QLabel(tr(i18n_key, self.settings.language))
+            self._hotkey_caption_labels[action_id] = lbl_cap
+            g_layout.addWidget(lbl_cap, row, 0)
 
             seq_edit = QKeySequenceEdit(
                 QKeySequence(self.settings.hotkeys.get(action_id, ""))
@@ -804,11 +851,11 @@ class BeamEyeTrackerApp(QMainWindow):
 
         v_layout.addLayout(g_layout)
 
-        btn_reset_hk = QPushButton("Przywróć domyślne skróty")
-        btn_reset_hk.clicked.connect(self.reset_default_hotkeys)
-        v_layout.addWidget(btn_reset_hk)
+        self.btn_reset_hk = QPushButton("Przywróć domyślne skróty")
+        self.btn_reset_hk.clicked.connect(self.reset_default_hotkeys)
+        v_layout.addWidget(self.btn_reset_hk)
 
-        layout.addWidget(grp)
+        layout.addWidget(self.grp_hotkeys)
         layout.addStretch()
         return w
 
@@ -824,28 +871,28 @@ class BeamEyeTrackerApp(QMainWindow):
         layout.setSpacing(10)
 
         # 1. Quick Gaming Presets
-        grp_presets = QGroupBox("Szybkie presety gier")
-        preset_layout = QHBoxLayout(grp_presets)
+        self.grp_presets = QGroupBox("Szybkie Presety Gier")
+        preset_layout = QHBoxLayout(self.grp_presets)
         preset_layout.setSpacing(8)
 
-        btn_ets2 = QPushButton("Preset: ETS2 / Jazda")
-        btn_ets2.setObjectName("PrimaryBtn")
-        btn_ets2.clicked.connect(lambda: self.apply_preset("ets2"))
-        preset_layout.addWidget(btn_ets2)
+        self.btn_preset_ets2 = QPushButton("Preset: ETS2 / Jazda")
+        self.btn_preset_ets2.setObjectName("PrimaryBtn")
+        self.btn_preset_ets2.clicked.connect(lambda: self.apply_preset("ets2"))
+        preset_layout.addWidget(self.btn_preset_ets2)
 
-        btn_flight = QPushButton("Preset: Lot (MSFS/DCS)")
-        btn_flight.clicked.connect(lambda: self.apply_preset("flight"))
-        preset_layout.addWidget(btn_flight)
+        self.btn_preset_flight = QPushButton("Preset: Lot (MSFS/DCS)")
+        self.btn_preset_flight.clicked.connect(lambda: self.apply_preset("flight"))
+        preset_layout.addWidget(self.btn_preset_flight)
 
-        btn_default = QPushButton("Domyślne 1:1")
-        btn_default.clicked.connect(lambda: self.apply_preset("default"))
-        preset_layout.addWidget(btn_default)
+        self.btn_preset_default = QPushButton("Domyślne 1:1")
+        self.btn_preset_default.clicked.connect(lambda: self.apply_preset("default"))
+        preset_layout.addWidget(self.btn_preset_default)
 
-        layout.addWidget(grp_presets)
+        layout.addWidget(self.grp_presets)
 
         # 2. Gaze-Assisted 6DoF (Extended View)
-        grp_ext = QGroupBox("Gaze-Assisted 6DoF (Extended View — Oczy + Głowa)")
-        ext_layout = QVBoxLayout(grp_ext)
+        self.grp_ext = QGroupBox("Gaze-Assisted 6DoF (Extended View — Oczy + Głowa)")
+        ext_layout = QVBoxLayout(self.grp_ext)
         ext_layout.setSpacing(8)
 
         self.chk_gaze_assist = QCheckBox(
@@ -855,7 +902,8 @@ class BeamEyeTrackerApp(QMainWindow):
         self.chk_gaze_assist.toggled.connect(self.on_gaze_assist_toggled)
         ext_layout.addWidget(self.chk_gaze_assist)
 
-        ext_layout.addWidget(QLabel("Siła domieszania oczu:"))
+        self.lbl_ga_strength_title = QLabel("Siła domieszania oczu:")
+        ext_layout.addWidget(self.lbl_ga_strength_title)
         ga_str_pct = max(
             0, min(100, int(round(self.settings.gaze_assist_strength * 100)))
         )
@@ -871,7 +919,8 @@ class BeamEyeTrackerApp(QMainWindow):
         ga_b1.addWidget(self.lbl_ga_strength)
         ext_layout.addLayout(ga_b1)
 
-        ext_layout.addWidget(QLabel("Martwa strefa środka:"))
+        self.lbl_ga_deadzone_title = QLabel("Martwa strefa środka:")
+        ext_layout.addWidget(self.lbl_ga_deadzone_title)
         ga_dz_pct = max(
             0, min(35, int(round(self.settings.gaze_assist_deadzone * 100)))
         )
@@ -887,7 +936,8 @@ class BeamEyeTrackerApp(QMainWindow):
         ga_b2.addWidget(self.lbl_ga_deadzone)
         ext_layout.addLayout(ga_b2)
 
-        ext_layout.addWidget(QLabel("Maks. obrót Yaw oczami:"))
+        self.lbl_ga_max_yaw_title = QLabel("Maks. obrót Yaw oczami:")
+        ext_layout.addWidget(self.lbl_ga_max_yaw_title)
         ga_yaw_deg = max(
             0, min(45, int(round(self.settings.gaze_assist_max_yaw_deg)))
         )
@@ -903,7 +953,8 @@ class BeamEyeTrackerApp(QMainWindow):
         ga_b3.addWidget(self.lbl_ga_max_yaw)
         ext_layout.addLayout(ga_b3)
 
-        ext_layout.addWidget(QLabel("Maks. pochylenie Pitch oczami:"))
+        self.lbl_ga_max_pitch_title = QLabel("Maks. pochylenie Pitch oczami:")
+        ext_layout.addWidget(self.lbl_ga_max_pitch_title)
         ga_pitch_deg = max(
             0, min(30, int(round(self.settings.gaze_assist_max_pitch_deg)))
         )
@@ -919,18 +970,19 @@ class BeamEyeTrackerApp(QMainWindow):
         ga_b4.addWidget(self.lbl_ga_max_pitch)
         ext_layout.addLayout(ga_b4)
 
-        layout.addWidget(grp_ext)
+        layout.addWidget(self.grp_ext)
 
         # 3. Sensitivity & Response Curves
-        grp = QGroupBox(
+        self.grp_basic_6dof = QGroupBox(
             f"Czułość i Nieliniowe Krzywe Reakcji "
             f"(Limity: ±{self.mechanics.head_yaw_max_output:.0f}° / "
             f"±{self.mechanics.head_pitch_max_output:.0f}° / "
             f"±{self.mechanics.head_roll_max_output:.0f}°)"
         )
-        g_layout = QVBoxLayout(grp)
+        g_layout = QVBoxLayout(self.grp_basic_6dof)
 
-        g_layout.addWidget(QLabel("Czułość Śledzenia Głowy (Head Sensitivity):"))
+        self.lbl_head_sens_title = QLabel("Czułość głowy:")
+        g_layout.addWidget(self.lbl_head_sens_title)
         self.sld_h_sens = QSlider(Qt.Horizontal)
         self.sld_h_sens.setRange(20, 250)
         self.sld_h_sens.setValue(int(round(self.settings.head_sensitivity * 100)))
@@ -941,7 +993,8 @@ class BeamEyeTrackerApp(QMainWindow):
         b1.addWidget(self.lbl_h_sens)
         g_layout.addLayout(b1)
 
-        g_layout.addWidget(QLabel("Czułość Śledzenia Wzroku (Eye Sensitivity):"))
+        self.lbl_eye_sens_title = QLabel("Czułość oczu:")
+        g_layout.addWidget(self.lbl_eye_sens_title)
         self.sld_e_sens = QSlider(Qt.Horizontal)
         self.sld_e_sens.setRange(20, 250)
         self.sld_e_sens.setValue(int(round(self.settings.eye_sensitivity * 100)))
@@ -952,7 +1005,8 @@ class BeamEyeTrackerApp(QMainWindow):
         b2.addWidget(self.lbl_e_sens)
         g_layout.addLayout(b2)
 
-        g_layout.addWidget(QLabel("Martwa Strefa (Deadzone):"))
+        self.lbl_dz_title = QLabel("Strefa martwa obrotu:")
+        g_layout.addWidget(self.lbl_dz_title)
         self.sld_dz = QSlider(Qt.Horizontal)
         self.sld_dz.setRange(0, 100)
         self.sld_dz.setValue(int(round(self.settings.deadzone_rot * 10)))
@@ -963,7 +1017,8 @@ class BeamEyeTrackerApp(QMainWindow):
         b3.addWidget(self.lbl_dz)
         g_layout.addLayout(b3)
 
-        g_layout.addWidget(QLabel("Wygładzanie Filtru 1-Euro (Smoothing):"))
+        self.lbl_smooth_title = QLabel("Wygładzanie filtru:")
+        g_layout.addWidget(self.lbl_smooth_title)
         self.sld_smooth = QSlider(Qt.Horizontal)
         self.sld_smooth.setRange(0, 100)
         self.sld_smooth.setValue(int(round(self.settings.smoothing * 100)))
@@ -974,19 +1029,23 @@ class BeamEyeTrackerApp(QMainWindow):
         b4.addWidget(self.lbl_smooth)
         g_layout.addLayout(b4)
 
-        layout.addWidget(grp)
+        layout.addWidget(self.grp_basic_6dof)
 
         # 4. Per-Axis 6DoF Tuning Grid
-        grp_axes = QGroupBox("Regulacja poszczególnych osi (6DoF)")
-        axis_grid = QGridLayout(grp_axes)
+        self.grp_axes = QGroupBox("Regulacja poszczególnych osi (6DoF)")
+        axis_grid = QGridLayout(self.grp_axes)
         axis_grid.setHorizontalSpacing(12)
         axis_grid.setVerticalSpacing(6)
         axis_grid.setColumnStretch(1, 1)
 
-        axis_grid.addWidget(QLabel("<b>Włącz</b>"), 0, 0)
-        axis_grid.addWidget(QLabel("<b>Oś</b>"), 0, 1)
-        axis_grid.addWidget(QLabel("<b>Skala</b>"), 0, 2)
-        axis_grid.addWidget(QLabel("<b>Kierunek</b>"), 0, 3)
+        self.lbl_col_axis_en = QLabel("<b>Włącz</b>")
+        self.lbl_col_axis_name = QLabel("<b>Oś</b>")
+        self.lbl_col_axis_scale = QLabel("<b>Skala</b>")
+        self.lbl_col_axis_inv = QLabel("<b>Odwróć</b>")
+        axis_grid.addWidget(self.lbl_col_axis_en, 0, 0)
+        axis_grid.addWidget(self.lbl_col_axis_name, 0, 1)
+        axis_grid.addWidget(self.lbl_col_axis_scale, 0, 2)
+        axis_grid.addWidget(self.lbl_col_axis_inv, 0, 3)
 
         axis_labels = {
             "yaw": "Yaw (Lewo / Prawo)",
@@ -1029,7 +1088,7 @@ class BeamEyeTrackerApp(QMainWindow):
 
             self._axis_controls[axis] = (chk_en, spin_scale, chk_inv)
 
-        layout.addWidget(grp_axes)
+        layout.addWidget(self.grp_axes)
         layout.addStretch()
 
         scroll.setWidget(content)
@@ -1039,8 +1098,8 @@ class BeamEyeTrackerApp(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
 
-        grp = QGroupBox("Transmisja Telemetrii do Gier (OpenTrack UDP)")
-        g_layout = QVBoxLayout(grp)
+        self.grp_game_conn = QGroupBox("OpenTrack UDP (Sieć lokalna)")
+        g_layout = QVBoxLayout(self.grp_game_conn)
         g_layout.setSpacing(10)
 
         self.chk_udp_enable = QCheckBox(
@@ -1051,20 +1110,23 @@ class BeamEyeTrackerApp(QMainWindow):
         g_layout.addWidget(self.chk_udp_enable)
 
         endpoint_grid = QGridLayout()
-        endpoint_grid.addWidget(QLabel("Host docelowy (IP):"), 0, 0)
+        self.lbl_udp_host = QLabel("Host docelowy (IP):")
+        endpoint_grid.addWidget(self.lbl_udp_host, 0, 0)
         self.edit_udp_host = QLineEdit(self.settings.udp_host)
         self.edit_udp_host.setPlaceholderText("127.0.0.1")
         self.edit_udp_host.editingFinished.connect(self.on_udp_endpoint_changed)
         endpoint_grid.addWidget(self.edit_udp_host, 0, 1)
 
-        endpoint_grid.addWidget(QLabel("Port UDP:"), 1, 0)
+        self.lbl_udp_port = QLabel("Port UDP:")
+        endpoint_grid.addWidget(self.lbl_udp_port, 1, 0)
         self.spin_udp_port = QSpinBox()
         self.spin_udp_port.setRange(1, 65535)
         self.spin_udp_port.setValue(self.settings.udp_port)
         self.spin_udp_port.valueChanged.connect(self.on_udp_endpoint_changed)
         endpoint_grid.addWidget(self.spin_udp_port, 1, 1)
 
-        endpoint_grid.addWidget(QLabel("Zachowanie przy utracie twarzy:"), 2, 0)
+        self.lbl_lost_face = QLabel("Zachowanie przy utracie twarzy:")
+        endpoint_grid.addWidget(self.lbl_lost_face, 2, 0)
         self.cb_lost_face_mode = QComboBox()
         self.cb_lost_face_mode.addItem("Utrzymaj ostatnią pozycję (Hold)", "hold")
         self.cb_lost_face_mode.addItem("Wyśrodkuj do zera (Center)", "center")
@@ -1097,7 +1159,7 @@ class BeamEyeTrackerApp(QMainWindow):
         )
         g_layout.addWidget(self.lbl_udp_counter)
 
-        layout.addWidget(grp)
+        layout.addWidget(self.grp_game_conn)
         layout.addStretch()
         return w
 
@@ -1111,8 +1173,8 @@ class BeamEyeTrackerApp(QMainWindow):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(8, 8, 8, 8)
 
-        grp = QGroupBox("Konfiguracja Bańki Wzroku (Gaze Overlay)")
-        g_layout = QVBoxLayout(grp)
+        self.grp_overlay = QGroupBox("Wygląd i Zachowanie Nakładki")
+        g_layout = QVBoxLayout(self.grp_overlay)
         g_layout.setSpacing(10)
 
         self.chk_ov_show = QCheckBox("Wyświetlaj nakładkę wzroku na pulpicie (F10)")
@@ -1127,7 +1189,8 @@ class BeamEyeTrackerApp(QMainWindow):
         self.chk_ov_obs.toggled.connect(self.on_overlay_hide_capture_toggled)
         g_layout.addWidget(self.chk_ov_obs)
 
-        g_layout.addWidget(QLabel("Monitor dla nakładki i kalibracji:"))
+        self.lbl_ov_monitor = QLabel("Monitor nakładki:")
+        g_layout.addWidget(self.lbl_ov_monitor)
         self.cb_overlay_screen = QComboBox()
         self._populate_screen_combo(self.cb_overlay_screen)
         self.cb_overlay_screen.currentIndexChanged.connect(
@@ -1146,7 +1209,8 @@ class BeamEyeTrackerApp(QMainWindow):
         color_row.addWidget(self.btn_ov_color, 1)
         g_layout.addLayout(color_row)
 
-        g_layout.addWidget(QLabel("Rozmiar bańki (Promień):"))
+        self.lbl_ov_radius_title = QLabel("Promień bańki:")
+        g_layout.addWidget(self.lbl_ov_radius_title)
         self.sld_r = QSlider(Qt.Horizontal)
         self.sld_r.setRange(15, 120)
         self.sld_r.setValue(self.settings.overlay_radius)
@@ -1157,7 +1221,8 @@ class BeamEyeTrackerApp(QMainWindow):
         r_box.addWidget(self.lbl_r)
         g_layout.addLayout(r_box)
 
-        g_layout.addWidget(QLabel("Przezroczystość (Alpha):"))
+        self.lbl_ov_alpha_title = QLabel("Przezroczystość:")
+        g_layout.addWidget(self.lbl_ov_alpha_title)
         self.sld_a = QSlider(Qt.Horizontal)
         self.sld_a.setRange(30, 255)
         self.sld_a.setValue(self.settings.overlay_alpha)
@@ -1168,9 +1233,10 @@ class BeamEyeTrackerApp(QMainWindow):
         a_box.addWidget(self.lbl_a)
         g_layout.addLayout(a_box)
 
-        g_layout.addWidget(
-            QLabel("Stabilność i Płynność Nakładki (Blokada Fiksacji):")
+        self.lbl_ov_smooth_title = QLabel(
+            "Stabilność i Płynność Nakładki (Blokada Fiksacji):"
         )
+        g_layout.addWidget(self.lbl_ov_smooth_title)
         smooth_pct = int(round(self.settings.smoothing * 100))
         self.sld_ov_smooth = QSlider(Qt.Horizontal)
         self.sld_ov_smooth.setRange(0, 100)
@@ -1182,7 +1248,8 @@ class BeamEyeTrackerApp(QMainWindow):
         s_box.addWidget(self.lbl_ov_smooth)
         g_layout.addLayout(s_box)
 
-        g_layout.addWidget(QLabel("Kompensacja głowy VOR — Poziom (Yaw):"))
+        self.lbl_vor_yaw_title = QLabel("Kompensacja głowy VOR — Poziom (Yaw):")
+        g_layout.addWidget(self.lbl_vor_yaw_title)
         vor_x_pct = max(
             0,
             min(
@@ -1200,7 +1267,8 @@ class BeamEyeTrackerApp(QMainWindow):
         vx_box.addWidget(self.lbl_vor_gain_x)
         g_layout.addLayout(vx_box)
 
-        g_layout.addWidget(QLabel("Kompensacja głowy VOR — Pion (Pitch):"))
+        self.lbl_vor_pitch_title = QLabel("Kompensacja głowy VOR — Pion (Pitch):")
+        g_layout.addWidget(self.lbl_vor_pitch_title)
         vor_y_pct = max(
             0,
             min(
@@ -1240,32 +1308,130 @@ class BeamEyeTrackerApp(QMainWindow):
         self._refresh_gaze_offset_label()
         g_layout.addWidget(self.lbl_gaze_offset)
 
-        layout.addWidget(grp)
+        layout.addWidget(self.grp_overlay)
         layout.addStretch()
 
         scroll.setWidget(content)
         return scroll
 
     def create_productivity_subtab(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        grp = QGroupBox("Inteligentna Prywatność & Skok Kursora")
-        g_layout = QVBoxLayout(grp)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(12)
 
-        chk_warp = QCheckBox("Skok kursora myszy wzrokiem (Mouse Gaze Warp)")
-        chk_warp.setChecked(False)
-        g_layout.addWidget(chk_warp)
+        # 1. Mouse Gaze Warp
+        self.grp_mouse_warp = QGroupBox("Mouse Gaze Warp (Skok kursora myszy)")
+        w_layout = QVBoxLayout(self.grp_mouse_warp)
+        w_layout.setSpacing(8)
 
-        chk_blur = QCheckBox(
-            "SmartBlur - Automatyczne przyciemnianie ekranu po odwróceniu wzroku"
+        self.chk_warp = QCheckBox(
+            "Włącz Mouse Gaze Warp (skok kursora do miejsca wzroku po ruchu myszą)"
         )
-        chk_blur.setChecked(True)
-        g_layout.addWidget(chk_blur)
+        self.chk_warp.setChecked(self.settings.mouse_warp_enabled)
+        self.chk_warp.toggled.connect(self.on_mouse_warp_toggled)
+        w_layout.addWidget(self.chk_warp)
 
-        layout.addWidget(grp)
+        self.lbl_warp_dist_title = QLabel("Min. dystans skoku kursora:")
+        w_layout.addWidget(self.lbl_warp_dist_title)
+        self.sld_warp_dist = QSlider(Qt.Horizontal)
+        self.sld_warp_dist.setRange(40, 600)
+        self.sld_warp_dist.setValue(self.settings.mouse_warp_min_distance_px)
+        self.lbl_warp_dist_val = QLabel(
+            f"{self.settings.mouse_warp_min_distance_px} px"
+        )
+        self.sld_warp_dist.valueChanged.connect(self.on_mouse_warp_dist_changed)
+        wd_box = QHBoxLayout()
+        wd_box.addWidget(self.sld_warp_dist)
+        wd_box.addWidget(self.lbl_warp_dist_val)
+        w_layout.addLayout(wd_box)
+
+        self.lbl_warp_cooldown_title = QLabel("Odstęp (cooldown):")
+        w_layout.addWidget(self.lbl_warp_cooldown_title)
+        cd_tenths = max(
+            1, min(30, int(round(self.settings.mouse_warp_cooldown_sec * 10)))
+        )
+        self.sld_warp_cooldown = QSlider(Qt.Horizontal)
+        self.sld_warp_cooldown.setRange(1, 30)
+        self.sld_warp_cooldown.setValue(cd_tenths)
+        self.lbl_warp_cooldown_val = QLabel(f"{cd_tenths / 10.0:.1f} s")
+        self.sld_warp_cooldown.valueChanged.connect(
+            self.on_mouse_warp_cooldown_changed
+        )
+        wc_box = QHBoxLayout()
+        wc_box.addWidget(self.sld_warp_cooldown)
+        wc_box.addWidget(self.lbl_warp_cooldown_val)
+        w_layout.addLayout(wc_box)
+
+        layout.addWidget(self.grp_mouse_warp)
+
+        # 2. SmartBlur Privacy Veil
+        self.grp_smart_blur = QGroupBox("SmartBlur — Ochrona Prywatności Ekranu")
+        b_layout = QVBoxLayout(self.grp_smart_blur)
+        b_layout.setSpacing(8)
+
+        self.chk_blur = QCheckBox(
+            "Włącz SmartBlur (przyciemnienie ekranu gdy odwrócisz wzrok)"
+        )
+        self.chk_blur.setChecked(self.settings.smart_blur_enabled)
+        self.chk_blur.toggled.connect(self.on_smart_blur_toggled)
+        b_layout.addWidget(self.chk_blur)
+
+        self.lbl_blur_delay_title = QLabel("Opóźnienie aktywacji:")
+        b_layout.addWidget(self.lbl_blur_delay_title)
+        delay_tenths = max(
+            2, min(50, int(round(self.settings.smart_blur_delay_sec * 10)))
+        )
+        self.sld_blur_delay = QSlider(Qt.Horizontal)
+        self.sld_blur_delay.setRange(2, 50)
+        self.sld_blur_delay.setValue(delay_tenths)
+        self.lbl_blur_delay_val = QLabel(f"{delay_tenths / 10.0:.1f} s")
+        self.sld_blur_delay.valueChanged.connect(self.on_smart_blur_delay_changed)
+        bd_box = QHBoxLayout()
+        bd_box.addWidget(self.sld_blur_delay)
+        bd_box.addWidget(self.lbl_blur_delay_val)
+        b_layout.addLayout(bd_box)
+
+        self.lbl_blur_dim_title = QLabel("Poziom przyciemnienia:")
+        b_layout.addWidget(self.lbl_blur_dim_title)
+        dim_pct = max(
+            10, min(95, int(round(self.settings.smart_blur_dim_intensity * 100)))
+        )
+        self.sld_blur_dim = QSlider(Qt.Horizontal)
+        self.sld_blur_dim.setRange(10, 95)
+        self.sld_blur_dim.setValue(dim_pct)
+        self.lbl_blur_dim_val = QLabel(f"{dim_pct}%")
+        self.sld_blur_dim.valueChanged.connect(self.on_smart_blur_dim_changed)
+        bi_box = QHBoxLayout()
+        bi_box.addWidget(self.sld_blur_dim)
+        bi_box.addWidget(self.lbl_blur_dim_val)
+        b_layout.addLayout(bi_box)
+
+        self.lbl_blur_yaw_title = QLabel("Kąt odwrócenia głowy:")
+        b_layout.addWidget(self.lbl_blur_yaw_title)
+        yaw_deg = max(
+            15, min(65, int(round(self.settings.smart_blur_away_yaw_deg)))
+        )
+        self.sld_blur_yaw = QSlider(Qt.Horizontal)
+        self.sld_blur_yaw.setRange(15, 65)
+        self.sld_blur_yaw.setValue(yaw_deg)
+        self.lbl_blur_yaw_val = QLabel(f"{yaw_deg}°")
+        self.sld_blur_yaw.valueChanged.connect(self.on_smart_blur_yaw_changed)
+        by_box = QHBoxLayout()
+        by_box.addWidget(self.sld_blur_yaw)
+        by_box.addWidget(self.lbl_blur_yaw_val)
+        b_layout.addLayout(by_box)
+
+        layout.addWidget(self.grp_smart_blur)
         layout.addStretch()
-        return w
+
+        scroll.setWidget(content)
+        return scroll
 
     # ---------------- Persistence & Sync Helpers ----------------
 
@@ -1300,6 +1466,7 @@ class BeamEyeTrackerApp(QMainWindow):
 
     def _apply_target_screen(self, screen_index: int) -> None:
         applied_idx = self.gaze_overlay.set_screen_index(screen_index)
+        self.smart_blur_overlay.set_screen_index(applied_idx)
         self.settings.overlay_screen_index = applied_idx
         self._sync_screen_selectors(applied_idx)
         self._save_settings()
@@ -1450,22 +1617,164 @@ class BeamEyeTrackerApp(QMainWindow):
         self._refresh_hotkey_captions()
 
     def _refresh_hotkey_captions(self) -> None:
+        lang = self.settings.language
         hk = self.settings.hotkeys
         k_rec = hk.get("recenter_6dof", "F12")
         k_gaze = hk.get("recenter_gaze", "Shift+F12")
         k_pause = hk.get("toggle_pause", "F11")
         k_ov = hk.get("toggle_overlay", "F10")
 
-        self.btn_recenter.setText(f"Wyśrodkuj ({k_rec})")
+        self.btn_recenter.setText(tr("btn_recenter", lang, key=k_rec))
         self.btn_pause.setText(
-            f"Wznów ({k_pause})" if self.is_tracking_paused else f"Pauza ({k_pause})"
+            tr("btn_resume", lang, key=k_pause)
+            if self.is_tracking_paused
+            else tr("btn_pause", lang, key=k_pause)
         )
         if hasattr(self, "btn_recenter_gaze"):
-            self.btn_recenter_gaze.setText(f"Wyśrodkuj wzrok ({k_gaze})")
-        if hasattr(self, "chk_ov_show"):
-            self.chk_ov_show.setText(
-                f"Wyświetlaj nakładkę wzroku na pulpicie ({k_ov})"
+            self.btn_recenter_gaze.setText(
+                tr("btn_recenter_gaze", lang, key=k_gaze)
             )
+        if hasattr(self, "chk_ov_show"):
+            self.chk_ov_show.setText(tr("chk_overlay_show", lang, key=k_ov))
+
+    def retranslate_ui(self) -> None:
+        """Apply active language (PL/EN) live across tabs, groups, buttons, and tray."""
+        lang = self.settings.language
+        self.setWindowTitle(tr("app_title", lang))
+
+        # Main tabs
+        self.nav_tabs.setTabText(0, tr("tab_general", lang))
+        self.nav_tabs.setTabText(1, tr("tab_features", lang))
+
+        # GENERAL subtabs
+        self.gen_subtabs.setTabText(0, tr("subtab_tracker", lang))
+        self.gen_subtabs.setTabText(1, tr("subtab_camera", lang))
+        self.gen_subtabs.setTabText(2, tr("subtab_general", lang))
+        self.gen_subtabs.setTabText(3, tr("subtab_performance", lang))
+        self.gen_subtabs.setTabText(4, tr("subtab_hotkeys", lang))
+
+        # FEATURES subtabs
+        self.feat_subtabs.setTabText(0, tr("subtab_ingame", lang))
+        self.feat_subtabs.setTabText(1, tr("subtab_game_conn", lang))
+        self.feat_subtabs.setTabText(2, tr("subtab_overlay", lang))
+        self.feat_subtabs.setTabText(3, tr("subtab_productivity", lang))
+
+        # Preview checkboxes & Tracker subtab
+        self.chk_mesh.setText(tr("chk_show_mesh", lang))
+        self.chk_gaze_ray.setText(tr("chk_show_gaze_ray", lang))
+        self.grp_engine.setTitle(tr("grp_engine", lang))
+        self.lbl_engine.setText(tr("lbl_engine", lang))
+        self.grp_calib.setTitle(tr("grp_calib", lang))
+        self.lbl_calib_mode.setText(tr("lbl_calib_mode", lang))
+        self.lbl_calib_monitor.setText(tr("lbl_calib_monitor", lang))
+        if not self.settings.calibration.calibrated:
+            self.btn_start_calib.setText(tr("btn_start_calib", lang))
+        self.grp_gizmo.setTitle(tr("grp_telemetry", lang))
+
+        # Camera subtab
+        self.grp_camera.setTitle(tr("grp_camera_device", lang))
+        self.lbl_camera_select.setText(tr("lbl_camera_select", lang))
+        self.btn_refresh_cams.setText(tr("btn_refresh_cameras", lang))
+        self.lbl_target_fps.setText(tr("lbl_target_fps", lang))
+        self.lbl_camera_pos.setText(tr("lbl_camera_pos", lang))
+        self.lbl_camera_tilt.setText(tr("lbl_camera_tilt", lang))
+        self.chk_mirror.setText(tr("chk_mirror", lang))
+        self.chk_test_mode.setText(tr("chk_sim_mode", lang))
+
+        # General, Performance, Hotkeys subtabs
+        self.grp_general_app.setTitle(tr("grp_general_app", lang))
+        self.chk_tray.setText(tr("chk_minimize_tray", lang))
+        self.lbl_language.setText(tr("lbl_language", lang))
+
+        self.grp_perf.setTitle(tr("grp_perf_profile", lang))
+        self.chk_low_lat.setText(tr("chk_low_latency", lang))
+        self.lbl_perf_profile.setText(tr("lbl_perf_profile", lang))
+
+        self.grp_hotkeys.setTitle(tr("grp_hotkeys", lang))
+        hk_key_map = {
+            "recenter_6dof": "hk_recenter_6dof",
+            "recenter_gaze": "hk_recenter_gaze",
+            "toggle_pause": "hk_toggle_pause",
+            "toggle_overlay": "hk_toggle_overlay",
+        }
+        for aid, i18n_k in hk_key_map.items():
+            lbl = self._hotkey_caption_labels.get(aid)
+            if lbl is not None:
+                lbl.setText(tr(i18n_k, lang))
+        self.btn_reset_hk.setText(tr("btn_reset_hotkeys", lang))
+
+        # In-Game 6DoF subtab
+        self.grp_presets.setTitle(tr("grp_presets", lang))
+        self.btn_preset_ets2.setText(tr("btn_preset_ets2", lang))
+        self.btn_preset_flight.setText(tr("btn_preset_flight", lang))
+        self.btn_preset_default.setText(tr("btn_preset_default", lang))
+        self.grp_ext.setTitle(tr("grp_extended_view", lang))
+        self.chk_gaze_assist.setText(tr("chk_gaze_assist", lang))
+        self.lbl_ga_strength_title.setText(tr("lbl_gaze_strength", lang))
+        self.lbl_ga_deadzone_title.setText(tr("lbl_gaze_deadzone", lang))
+        self.lbl_ga_max_yaw_title.setText(tr("lbl_gaze_max_yaw", lang))
+        self.lbl_ga_max_pitch_title.setText(tr("lbl_gaze_max_pitch", lang))
+        self.grp_basic_6dof.setTitle(tr("grp_basic_6dof", lang))
+        self.lbl_head_sens_title.setText(tr("lbl_head_sens", lang))
+        self.lbl_eye_sens_title.setText(tr("lbl_eye_sens", lang))
+        self.lbl_dz_title.setText(tr("lbl_deadzone", lang))
+        self.lbl_smooth_title.setText(tr("lbl_smoothing", lang))
+        self.grp_axes.setTitle(tr("grp_axis_controls", lang))
+        self.lbl_col_axis_en.setText(f"<b>{tr('col_axis_enable', lang)}</b>")
+        self.lbl_col_axis_name.setText(f"<b>{tr('col_axis_name', lang)}</b>")
+        self.lbl_col_axis_scale.setText(f"<b>{tr('col_axis_scale', lang)}</b>")
+        self.lbl_col_axis_inv.setText(f"<b>{tr('col_axis_invert', lang)}</b>")
+        inv_lbl = tr("col_axis_invert", lang)
+        for _chk_en, _spin, chk_inv in self._axis_controls.values():
+            chk_inv.setText(inv_lbl)
+
+        # Game Connection subtab
+        self.grp_game_conn.setTitle(tr("grp_udp", lang))
+        self.chk_udp_enable.setText(tr("chk_udp_enabled", lang))
+        self.lbl_udp_host.setText(tr("lbl_udp_host", lang))
+        self.lbl_udp_port.setText(tr("lbl_udp_port", lang))
+        self.lbl_lost_face.setText(tr("lbl_lost_face", lang))
+        self.chk_ft.setText(tr("chk_freetrack", lang))
+
+        # Overlay subtab
+        self.grp_overlay.setTitle(tr("grp_overlay_settings", lang))
+        self.chk_ov_obs.setText(tr("chk_overlay_obs", lang))
+        self.lbl_ov_monitor.setText(tr("lbl_overlay_monitor", lang))
+        self.btn_ov_color.setText(tr("btn_overlay_color", lang))
+        self.lbl_ov_radius_title.setText(tr("lbl_overlay_radius", lang))
+        self.lbl_ov_alpha_title.setText(tr("lbl_overlay_alpha", lang))
+        self.lbl_ov_smooth_title.setText(tr("lbl_overlay_smoothing", lang))
+        self.lbl_vor_yaw_title.setText(tr("lbl_vor_yaw", lang))
+        self.lbl_vor_pitch_title.setText(tr("lbl_vor_pitch", lang))
+        self.btn_reset_gaze_offset.setText(tr("btn_reset_gaze_offset", lang))
+
+        # Productivity & Privacy subtab + SmartBlur banner
+        self.grp_mouse_warp.setTitle(tr("grp_mouse_warp", lang))
+        self.chk_warp.setText(tr("chk_mouse_warp", lang))
+        self.lbl_warp_dist_title.setText(tr("lbl_warp_dist", lang))
+        self.lbl_warp_cooldown_title.setText(tr("lbl_warp_cooldown", lang))
+        self.grp_smart_blur.setTitle(tr("grp_smart_blur", lang))
+        self.chk_blur.setText(tr("chk_smart_blur", lang))
+        self.lbl_blur_delay_title.setText(tr("lbl_blur_delay", lang))
+        self.lbl_blur_dim_title.setText(tr("lbl_blur_dim", lang))
+        self.lbl_blur_yaw_title.setText(tr("lbl_blur_yaw", lang))
+        self.smart_blur_overlay.set_banner_text(tr("smart_blur_banner", lang))
+
+        # Tray menu items
+        if self.act_tray_show is not None:
+            self.act_tray_show.setText(tr("tray_show", lang))
+        if self.act_tray_rec6 is not None:
+            self.act_tray_rec6.setText(tr("tray_recenter_6dof", lang))
+        if self.act_tray_rec_gaze is not None:
+            self.act_tray_rec_gaze.setText(tr("tray_recenter_gaze", lang))
+        if self.act_tray_pause is not None:
+            self.act_tray_pause.setText(tr("tray_pause", lang))
+        if self.act_tray_overlay is not None:
+            self.act_tray_overlay.setText(tr("tray_overlay", lang))
+        if self.act_tray_quit is not None:
+            self.act_tray_quit.setText(tr("tray_quit", lang))
+
+        self._refresh_hotkey_captions()
 
     @Slot(str)
     def on_global_hotkey_triggered(self, action_id: str) -> None:
@@ -1514,19 +1823,19 @@ class BeamEyeTrackerApp(QMainWindow):
         tray.setToolTip("Beam Eye Tracker")
 
         menu = QMenu(self)
-        act_show = QAction("Pokaż okno", self)
-        act_show.triggered.connect(self.restore_from_tray)
-        menu.addAction(act_show)
+        self.act_tray_show = QAction("Pokaż okno", self)
+        self.act_tray_show.triggered.connect(self.restore_from_tray)
+        menu.addAction(self.act_tray_show)
 
         menu.addSeparator()
 
-        act_rec6 = QAction("Wyśrodkuj 6DoF", self)
-        act_rec6.triggered.connect(self.recenter_tracking)
-        menu.addAction(act_rec6)
+        self.act_tray_rec6 = QAction("Wyśrodkuj 6DoF", self)
+        self.act_tray_rec6.triggered.connect(self.recenter_tracking)
+        menu.addAction(self.act_tray_rec6)
 
-        act_rec_gaze = QAction("Wyśrodkuj wzrok", self)
-        act_rec_gaze.triggered.connect(self.recenter_gaze_center)
-        menu.addAction(act_rec_gaze)
+        self.act_tray_rec_gaze = QAction("Wyśrodkuj wzrok", self)
+        self.act_tray_rec_gaze.triggered.connect(self.recenter_gaze_center)
+        menu.addAction(self.act_tray_rec_gaze)
 
         self.act_tray_pause = QAction("Pauza", self)
         self.act_tray_pause.triggered.connect(self.toggle_pause)
@@ -1540,9 +1849,9 @@ class BeamEyeTrackerApp(QMainWindow):
 
         menu.addSeparator()
 
-        act_quit = QAction("Zakończ", self)
-        act_quit.triggered.connect(self.quit_application)
-        menu.addAction(act_quit)
+        self.act_tray_quit = QAction("Zakończ", self)
+        self.act_tray_quit.triggered.connect(self.quit_application)
+        menu.addAction(self.act_tray_quit)
 
         tray.setContextMenu(menu)
         tray.activated.connect(self.on_tray_activated)
@@ -1601,6 +1910,69 @@ class BeamEyeTrackerApp(QMainWindow):
 
     def on_minimize_to_tray_toggled(self, checked: bool) -> None:
         self.settings.minimize_to_tray = bool(checked)
+        self._save_settings()
+
+    def on_language_changed(self, index: int) -> None:
+        lang = self.cb_lang.currentData()
+        if isinstance(lang, str) and lang in VALID_LANGUAGES:
+            self.settings.language = lang
+            self.retranslate_ui()
+            self._save_settings()
+
+    def on_mouse_warp_toggled(self, checked: bool) -> None:
+        state = bool(checked)
+        self.settings.mouse_warp_enabled = state
+        self.mouse_warper.configure(
+            enabled=(state and self.screenshot_path is None)
+        )
+        self._save_settings()
+
+    def on_mouse_warp_dist_changed(self, value: int) -> None:
+        clamped = max(40, min(600, int(value)))
+        self.lbl_warp_dist_val.setText(f"{clamped} px")
+        self.settings.mouse_warp_min_distance_px = clamped
+        self.mouse_warper.configure(min_warp_distance_px=float(clamped))
+        self._save_settings()
+
+    def on_mouse_warp_cooldown_changed(self, value: int) -> None:
+        clamped = max(1, min(30, int(value)))
+        sec = float(clamped) / 10.0
+        self.lbl_warp_cooldown_val.setText(f"{sec:.1f} s")
+        self.settings.mouse_warp_cooldown_sec = sec
+        self.mouse_warper.configure(cooldown_sec=sec)
+        self._save_settings()
+
+    def on_smart_blur_toggled(self, checked: bool) -> None:
+        state = bool(checked)
+        self.settings.smart_blur_enabled = state
+        self.smart_blur_controller.configure(
+            enabled=(state and self.screenshot_path is None)
+        )
+        if not state:
+            self.smart_blur_overlay.set_dim_opacity(0.0, allow_show=False)
+        self._save_settings()
+
+    def on_smart_blur_delay_changed(self, value: int) -> None:
+        clamped = max(2, min(50, int(value)))
+        sec = float(clamped) / 10.0
+        self.lbl_blur_delay_val.setText(f"{sec:.1f} s")
+        self.settings.smart_blur_delay_sec = sec
+        self.smart_blur_controller.configure(away_delay_sec=sec)
+        self._save_settings()
+
+    def on_smart_blur_dim_changed(self, value: int) -> None:
+        clamped = max(10, min(95, int(value)))
+        dim = float(clamped) / 100.0
+        self.lbl_blur_dim_val.setText(f"{clamped}%")
+        self.settings.smart_blur_dim_intensity = dim
+        self.smart_blur_controller.configure(dim_intensity=dim)
+        self._save_settings()
+
+    def on_smart_blur_yaw_changed(self, value: int) -> None:
+        clamped = max(15, min(65, int(value)))
+        self.lbl_blur_yaw_val.setText(f"{clamped}°")
+        self.settings.smart_blur_away_yaw_deg = float(clamped)
+        self.smart_blur_controller.configure(away_yaw_deg=float(clamped))
         self._save_settings()
 
     def on_low_latency_toggled(self, checked: bool) -> None:
@@ -2029,9 +2401,13 @@ class BeamEyeTrackerApp(QMainWindow):
         self.btn_pause.setStyleSheet(
             "background-color: #f59e0b;" if self.is_tracking_paused else ""
         )
+        if self.is_tracking_paused:
+            self.smart_blur_controller.reset()
+            self.smart_blur_overlay.set_dim_opacity(0.0, allow_show=False)
+            self.mouse_warper.reset()
         if self.act_tray_pause is not None:
             self.act_tray_pause.setText(
-                "Wznów" if self.is_tracking_paused else "Pauza"
+                tr("tray_pause", self.settings.language)
             )
 
     def set_overlay_enabled(self, enabled: bool) -> None:
@@ -2146,6 +2522,32 @@ class BeamEyeTrackerApp(QMainWindow):
 
         self.gaze_overlay.update_from_poses(raw_pose, filtered_pose)
 
+        if self.screenshot_path is None:
+            now = time.monotonic()
+            if self.mouse_warper.enabled:
+                geo = self.gaze_overlay.geometry()
+                gaze_px = (
+                    geo.x() + int(round(self.gaze_overlay._target_x * geo.width())),
+                    geo.y() + int(round(self.gaze_overlay._target_y * geo.height())),
+                )
+                self.mouse_warper.update(
+                    now,
+                    gaze_px,
+                    raw_pose.face_detected,
+                    raw_pose.is_blinking,
+                )
+
+            if self.smart_blur_controller.enabled:
+                dim_alpha = self.smart_blur_controller.update(
+                    now,
+                    raw_pose.face_detected,
+                    filtered_pose.yaw,
+                    filtered_pose.pitch,
+                )
+                self.smart_blur_overlay.set_dim_opacity(dim_alpha, allow_show=True)
+            elif self.smart_blur_overlay.isVisible():
+                self.smart_blur_overlay.set_dim_opacity(0.0, allow_show=False)
+
     @Slot(str, bool)
     def on_camera_status(self, status_message: str, is_connected: bool) -> None:
         self.video_preview.set_camera_status(is_connected, status_message)
@@ -2183,6 +2585,10 @@ class BeamEyeTrackerApp(QMainWindow):
             self.freetrack_broadcaster.close()
             self.gaze_overlay.hide()
             self.gaze_overlay.close()
+            self.smart_blur_controller.reset()
+            self.smart_blur_overlay.set_dim_opacity(0.0, allow_show=False)
+            self.smart_blur_overlay.close()
+            self.mouse_warper.reset()
             if self.tray_icon is not None:
                 self.tray_icon.hide()
         event.accept()

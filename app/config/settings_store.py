@@ -17,6 +17,7 @@ VALID_CAMERA_POSITIONS: tuple[str, ...] = ("top", "bottom", "left", "right")
 VALID_TRACKER_BACKENDS: tuple[str, ...] = ("mediapipe", "haar")
 VALID_CALIBRATION_POINTS: tuple[int, ...] = (5, 9)
 VALID_PERFORMANCE_PROFILES: tuple[str, ...] = ("eco", "balanced", "gaming")
+VALID_LANGUAGES: tuple[str, ...] = ("pl", "en")
 SIXDOF_AXES: tuple[str, ...] = ("yaw", "pitch", "roll", "x", "y", "z")
 VALID_GAMING_PRESETS: tuple[str, ...] = ("default", "ets2", "flight")
 DEFAULT_HOTKEYS: dict[str, str] = {
@@ -125,11 +126,21 @@ class AppSettings:
     lost_face_mode: str = "hold"
     freetrack_enabled: bool = False
 
-    # Windows UX, performance profiles, and configurable global hotkeys (no OS autostart)
+    # Windows UX, performance profiles, i18n, and configurable global hotkeys (no OS autostart)
+    language: str = "pl"
     minimize_to_tray: bool = False
     performance_profile: str = "balanced"
     low_latency_mode: bool = False
     hotkeys: dict[str, str] = field(default_factory=default_hotkeys)
+
+    # Productivity & Privacy (Mouse Gaze Warp & SmartBlur)
+    mouse_warp_enabled: bool = False
+    mouse_warp_min_distance_px: int = 180
+    mouse_warp_cooldown_sec: float = 0.6
+    smart_blur_enabled: bool = False
+    smart_blur_delay_sec: float = 1.2
+    smart_blur_dim_intensity: float = 0.65
+    smart_blur_away_yaw_deg: float = 32.0
 
     # Gaze calibration & recenter profile
     calibration: CalibrationProfile = field(default_factory=CalibrationProfile)
@@ -146,6 +157,7 @@ class AppSettings:
             overlay_color_rgb=m.gaze_overlay_color_rgb,
             udp_host=m.opentrack_default_host,
             udp_port=m.opentrack_default_udp_port,
+            smart_blur_dim_intensity=m.privacy_dim_intensity,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -191,9 +203,17 @@ class AppSettings:
             "udp_port": int(self.udp_port),
             "lost_face_mode": str(self.lost_face_mode),
             "freetrack_enabled": bool(self.freetrack_enabled),
+            "language": str(self.language),
             "minimize_to_tray": bool(self.minimize_to_tray),
             "performance_profile": str(self.performance_profile),
             "low_latency_mode": bool(self.low_latency_mode),
+            "mouse_warp_enabled": bool(self.mouse_warp_enabled),
+            "mouse_warp_min_distance_px": int(self.mouse_warp_min_distance_px),
+            "mouse_warp_cooldown_sec": float(self.mouse_warp_cooldown_sec),
+            "smart_blur_enabled": bool(self.smart_blur_enabled),
+            "smart_blur_delay_sec": float(self.smart_blur_delay_sec),
+            "smart_blur_dim_intensity": float(self.smart_blur_dim_intensity),
+            "smart_blur_away_yaw_deg": float(self.smart_blur_away_yaw_deg),
             "hotkeys": {
                 action: (
                     str(self.hotkeys.get(action, default_seq)).strip() or default_seq
@@ -270,6 +290,10 @@ class AppSettings:
         if perf_profile not in VALID_PERFORMANCE_PROFILES:
             perf_profile = defaults.performance_profile
 
+        language = str(data.get("language", defaults.language)).strip().lower()
+        if language not in VALID_LANGUAGES:
+            language = "pl"
+
         hotkeys = default_hotkeys()
         raw_hotkeys = data.get("hotkeys")
         if isinstance(raw_hotkeys, dict):
@@ -331,9 +355,27 @@ class AppSettings:
             udp_port=_int("udp_port", defaults.udp_port, 1, 65535),
             lost_face_mode=lost_mode,
             freetrack_enabled=_bool("freetrack_enabled", defaults.freetrack_enabled),
+            language=language,
             minimize_to_tray=_bool("minimize_to_tray", defaults.minimize_to_tray),
             performance_profile=perf_profile,
             low_latency_mode=_bool("low_latency_mode", defaults.low_latency_mode),
+            mouse_warp_enabled=_bool("mouse_warp_enabled", defaults.mouse_warp_enabled),
+            mouse_warp_min_distance_px=_int(
+                "mouse_warp_min_distance_px", defaults.mouse_warp_min_distance_px, 40, 600
+            ),
+            mouse_warp_cooldown_sec=_float(
+                "mouse_warp_cooldown_sec", defaults.mouse_warp_cooldown_sec, 0.1, 3.0
+            ),
+            smart_blur_enabled=_bool("smart_blur_enabled", defaults.smart_blur_enabled),
+            smart_blur_delay_sec=_float(
+                "smart_blur_delay_sec", defaults.smart_blur_delay_sec, 0.2, 5.0
+            ),
+            smart_blur_dim_intensity=_float(
+                "smart_blur_dim_intensity", defaults.smart_blur_dim_intensity, 0.1, 0.95
+            ),
+            smart_blur_away_yaw_deg=_float(
+                "smart_blur_away_yaw_deg", defaults.smart_blur_away_yaw_deg, 15.0, 65.0
+            ),
             hotkeys=hotkeys,
             calibration=CalibrationProfile.from_dict(data.get("calibration")),
         )

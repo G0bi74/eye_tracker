@@ -1,5 +1,6 @@
-"""Configuration loaders and persistent user settings store."""
+"""Configuration loaders, i18n translations, and persistent user settings store."""
 
+from app.config.i18n import DEFAULT_LANGUAGE, TRANSLATIONS, tr
 from app.config.mechanics_loader import (
     DEFAULT_MECHANICS_PATH,
     MECHANICS_KEYS,
@@ -12,6 +13,7 @@ from app.config.settings_store import (
     VALID_CALIBRATION_POINTS,
     VALID_CAMERA_POSITIONS,
     VALID_GAMING_PRESETS,
+    VALID_LANGUAGES,
     VALID_LOST_FACE_MODES,
     VALID_PERFORMANCE_PROFILES,
     VALID_TRACKER_BACKENDS,
@@ -30,14 +32,17 @@ __all__ = [
     "AppSettings",
     "AxisConfig",
     "DEFAULT_HOTKEYS",
+    "DEFAULT_LANGUAGE",
     "DEFAULT_MECHANICS_PATH",
     "MECHANICS_KEYS",
     "MechanicsConfig",
     "SIXDOF_AXES",
     "SettingsStore",
+    "TRANSLATIONS",
     "VALID_CALIBRATION_POINTS",
     "VALID_CAMERA_POSITIONS",
     "VALID_GAMING_PRESETS",
+    "VALID_LANGUAGES",
     "VALID_LOST_FACE_MODES",
     "VALID_PERFORMANCE_PROFILES",
     "VALID_TRACKER_BACKENDS",
@@ -48,4 +53,5 @@ __all__ = [
     "load_mechanics",
     "load_settings",
     "save_settings",
+    "tr",
 ]

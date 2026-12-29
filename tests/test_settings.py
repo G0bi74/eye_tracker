@@ -492,6 +492,71 @@ class TestSettingsStore(unittest.TestCase):
         self.assertFalse(clamped.axis_configs["roll"].enabled)
         self.assertAlmostEqual(clamped.axis_configs["pitch"].scale, 1.0, places=9)
 
+    def test_etap4b_language_mouse_warp_and_smart_blur_roundtrip(self) -> None:
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap4b_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            settings = AppSettings(
+                language="en",
+                mouse_warp_enabled=True,
+                mouse_warp_min_distance_px=240,
+                mouse_warp_cooldown_sec=0.85,
+                smart_blur_enabled=True,
+                smart_blur_delay_sec=1.8,
+                smart_blur_dim_intensity=0.75,
+                smart_blur_away_yaw_deg=40.0,
+            )
+            store.save(settings)
+            loaded = store.load()
+
+            self.assertEqual(loaded.language, "en")
+            self.assertIs(loaded.mouse_warp_enabled, True)
+            self.assertEqual(loaded.mouse_warp_min_distance_px, 240)
+            self.assertAlmostEqual(loaded.mouse_warp_cooldown_sec, 0.85, places=9)
+            self.assertIs(loaded.smart_blur_enabled, True)
+            self.assertAlmostEqual(loaded.smart_blur_delay_sec, 1.8, places=9)
+            self.assertAlmostEqual(loaded.smart_blur_dim_intensity, 0.75, places=9)
+            self.assertAlmostEqual(loaded.smart_blur_away_yaw_deg, 40.0, places=9)
+
+        # Validation & clamping checks
+        sanitized = AppSettings.from_dict(
+            {
+                "language": "fr",
+                "mouse_warp_min_distance_px": 5,
+                "mouse_warp_cooldown_sec": 99.0,
+                "smart_blur_delay_sec": 0.0,
+                "smart_blur_dim_intensity": 2.0,
+                "smart_blur_away_yaw_deg": 5.0,
+            },
+            mechanics=mechanics,
+        )
+        self.assertEqual(sanitized.language, "pl")
+        self.assertEqual(sanitized.mouse_warp_min_distance_px, 40)
+        self.assertAlmostEqual(sanitized.mouse_warp_cooldown_sec, 3.0, places=9)
+        self.assertAlmostEqual(sanitized.smart_blur_delay_sec, 0.2, places=9)
+        self.assertAlmostEqual(sanitized.smart_blur_dim_intensity, 0.95, places=9)
+        self.assertAlmostEqual(sanitized.smart_blur_away_yaw_deg, 15.0, places=9)
+
+        sanitized_hi = AppSettings.from_dict(
+            {
+                "language": "en",
+                "mouse_warp_min_distance_px": 9999,
+                "mouse_warp_cooldown_sec": 0.01,
+                "smart_blur_delay_sec": 20.0,
+                "smart_blur_dim_intensity": 0.01,
+                "smart_blur_away_yaw_deg": 120.0,
+            },
+            mechanics=mechanics,
+        )
+        self.assertEqual(sanitized_hi.language, "en")
+        self.assertEqual(sanitized_hi.mouse_warp_min_distance_px, 600)
+        self.assertAlmostEqual(sanitized_hi.mouse_warp_cooldown_sec, 0.1, places=9)
+        self.assertAlmostEqual(sanitized_hi.smart_blur_delay_sec, 5.0, places=9)
+        self.assertAlmostEqual(sanitized_hi.smart_blur_dim_intensity, 0.1, places=9)
+        self.assertAlmostEqual(sanitized_hi.smart_blur_away_yaw_deg, 65.0, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()
