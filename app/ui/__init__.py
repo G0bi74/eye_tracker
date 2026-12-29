@@ -7,6 +7,7 @@ from app.ui.calibration_wizard import (
     calibration_model_label,
     calibration_quality_label,
 )
+from app.ui.curve_editor import ResponseCurveEditorWidget
 from app.ui.gaze_overlay import GazeOverlayWindow
 from app.ui.main_window import BeamEyeTrackerApp
 from app.ui.smart_blur_overlay import SmartBlurOverlayWindow
@@ -18,6 +19,7 @@ __all__ = [
     "GazeDotCanvas",
     "GazeOverlayWindow",
     "HeadOrientationGizmo",
+    "ResponseCurveEditorWidget",
     "SmartBlurOverlayWindow",
     "VideoPreviewWidget",
     "calibration_accuracy_pct",

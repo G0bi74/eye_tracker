@@ -58,4 +58,16 @@ Gałąź `main` pozostała na w pełni przetestowanym stanie po Etapie 3 (`b7e76
 - [ ] Zminimalizuj aplikację do zasobnika systemowego, kliknij PPM ikonę w trayu → **`Profil gry`** i przełącz profil bez otwierania głównego okna — potwierdź, że ustawienia i zaznaczenie w menu aktualizują się na żywo.
 - [ ] Wybierz swój profil własny i przetestuj **`Usuń własny`** (przycisk powinien być nieaktywny dla profili wbudowanych).
 
+---
+
+## Etap 4D — Graficzny edytor krzywych odpowiedzi 6DoF i aktualizacja dokumentacji
+
+### 9. Interaktywny edytor krzywych (`FEATURES → Kamera w Grze (6DoF)`)
+- [ ] Przełącz wybór osi w **`Edytor Krzywych Odpowiedzi (6DoF)`** (`Yaw`, `Pitch`, `Roll`, `X`, `Y`, `Z`) i sprawdź, że podczas poruszania głową na wykresie płynnie przesuwa się **żywy punkt** `(Wejście → Wyjście)`.
+- [ ] Złap **LPM** dowolny punkt na krzywej `Yaw` i przeciągnij go (np. płaska martwa strefa `0–3°`, potem stromy wzrost do `90°` przy `25°` obrotu głowy) — badge powinien przełączyć się na **`Własna (N pkt)`**, a ruch w OpenTrack powinien natychmiast stosować nową krzywą.
+- [ ] **Podwójny klik LPM** na wykresie dodaje nowy punkt kontrolny (do 8 pkt), a **PPM na punkcie** go usuwa.
+- [ ] Zapisz ustawienia jako własny profil gry, przełącz na inny profil i wróć — sprawdź, że niestandardowe punkty krzywej odtwarzają się poprawnie po przełączeniu i po restarcie aplikacji.
+- [ ] Kliknij **`Resetuj krzywą`** — krzywa powinna wrócić do trybu **`Parametryczna`**.
+
+
 

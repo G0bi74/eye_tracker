@@ -2,7 +2,7 @@
 
 Otwartoźródłowa aplikacja desktopowa do śledzenia głowy **6DoF** (`X, Y, Z, Yaw, Pitch, Roll`) oraz śledzenia wzroku z wykorzystaniem zwykłej kamerki internetowej — zbudowana w **Python 3.13 + PySide6 (Qt6) + OpenCV + MediaPipe Tasks API**.
 
-Projekt skupia się na stabilnym działaniu w grach symulacyjnych (np. *Euro Truck Simulator 2*, *MSFS*, *DCS World*, *Assetto Corsa*) oraz płynnej nakładce wzroku na pulpicie Windows.
+Projekt jest zoptymalizowany pod gry symulacyjne (*Euro Truck Simulator 2*, *Assetto Corsa*, *MSFS*, *DCS World*, *Star Citizen*, *Arma 3*, *Farming Simulator*) oraz płynną nakładkę wzroku i narzędzia produktywności na pulpicie Windows.
 
 ---
 
@@ -11,21 +11,23 @@ Projekt skupia się na stabilnym działaniu w grach symulacyjnych (np. *Euro Tru
 - **Śledzenie twarzy 3D i 6DoF (`MediaPipe FaceLandmarker`)**:
   - 478 landmarków 3D z pełną 468-punktową macierzą transformacji (`facial_transformation_matrixes`) oraz automatycznym fallbackiem na `cv2.solvePnP` i kaskadę Haar (`HaarFaceTracker`).
   - Przechwytywanie HD `1280×720` (`MJPG`, `CAP_PROP_BUFFERSIZE=1`, `CAP_DSHOW` z fallbackiem `CAP_MSMF`) na dedykowanym wątku `CameraWorker` z kompensacją pozycji (`top`/`bottom`/`left`/`right`) i pochylenia kamery (`-30°..+30°`).
-- **Śledzenie wzroku z tęczówek + neural blendshapes**:
-  - Położenie tęczówek liczone względem sztywnej osi kącików oczu (`0.25 * eye_w`, odporne na opadanie powieki i przechył głowy) łączone z MediaPipe `eyeLook*` blendshapes (`60/40` X, `35/65` Y) oraz ochroną przed mruganiem (**blink hold**).
-- **Pełnoekranowa kalibracja 1:1 (5 lub 9 punktów) + fizyczny model VOR**:
-  - Krok 2 zajmuje dokładnie 100% monitora (1:1 z nakładką), z wyborem monitora docelowego, spokojnym tempem zbierania i osobnym ekranem pauzy przed 6-sekundowym krokiem auto-kalibracji ruchów głowy **VOR** (`fit_vor_head_gains`, niezależne wzmocnienia `VOR Poziom` / `VOR Pion`).
-  - Szybka korekta środka wzroku jednym skrótem (`Shift+F12`) bez pełnej rekalibracji.
-- **Płynna nakładka wzroku 60 Hz (`GazeOverlayWindow`)**:
-  - Dwustanowy filtr fiksacja/sakkada (`GazeFixationFilter`: 3-klatkowa mediana + blokada fiksacji ze spójnością kierunkową + szybkie odblokowanie przy sakkadzie) oraz płynna interpolacja 60 Hz i wygładzanie `yaw`/`pitch`.
-- **Wyjścia dla gier (równoległe)**:
-  - **OpenTrack UDP** (48-bajtowy pakiet `<6d`, konfigurowalny host/port, domyślnie `127.0.0.1:4242`).
-  - **FreeTrack 2.0 / TrackIR** (`FT_SharedMem` przez pamięć współdzieloną Windows `mmap`, radiany + milimetry).
-  - Konfigurowalne zachowanie po utracie twarzy (`hold` — zamrożenie pozycji lub `center` — wyśrodkowanie).
-- **Integracja z Windows (bez wymuszania autostartu)**:
-  - Globalne skróty klawiszowe Win32 (`RegisterHotKey` / `WM_HOTKEY`) działające w grach pełnoekranowych, z interaktywnym rebindingiem w zakładce `Klawisze` (domyślnie `F12`, `Shift+F12`, `F11`, `F10`).
-  - Zasobnik systemowy (`QSystemTrayIcon`) wyłączający generowanie podglądu `QImage` po zminimalizowaniu, oszczędzając CPU w trakcie gry.
-  - Profile wydajności (`Eco`, `Zbalansowany`, `Gaming`) oraz tryb `Low Latency`.
+- **Gaze-Assisted 6DoF (Extended View), 8 profili gier i graficzny edytor krzywych**:
+  - Kontrolowane domieszanie ruchu oczu do `Yaw`/`Pitch` kamery w grze (z martwą strefą środka i ochroną przed mruganiem).
+  - **8 predefiniowanych profili gier**: *Domyślny 1:1*, *ETS2 / ATS*, *Assetto Corsa / Drift*, *MSFS / X-Plane*, *DCS / IL-2 / War Thunder*, *Star Citizen / Elite Dangerous*, *Arma 3 / DayZ / Squad*, *Farming Simulator / SnowRunner* + zapis/usuwanie **własnych profili użytkownika** i szybkie przełączanie z zasobnika systemowego.
+  - **Interaktywny graficzny edytor krzywych 6DoF na żywo** (przeciąganie punktów kontrolnych, 2× klik dodaj, PPM usuń, żywy wskaźnik pozycji głowy) oraz pełna regulacja 6 osi (`włącz`, `skala`, `odwróć`).
+- **Śledzenie wzroku z tęczówek + pełnoekranowa kalibracja 1:1 + fizyczny VOR**:
+  - Położenie tęczówek względem sztywnej osi kącików oczu (`0.25 * eye_w`, odporne na opadanie powieki i roll) łączone z MediaPipe `eyeLook*` blendshapes (`60/40` X, `35/65` Y) i ochroną **blink hold**.
+  - Kalibracja 5 lub 9 punktów (1:1 na pełnym ekranie wybranego monitora) + 6-sekundowa auto-kalibracja ruchów głowy **VOR** (`fit_vor_head_gains`, niezależne suwaki `VOR Poziom` / `VOR Pion`) + szybka korekta środka (`Shift+F12`).
+- **Nakładka wzroku 60 Hz (`GazeOverlayWindow`)**:
+  - Dwustanowy filtr fiksacja/sakkada (`GazeFixationFilter`) + interpolacja 60 Hz + wygładzanie `yaw`/`pitch`.
+  - Wybór koloru bańki (`RGB`) oraz ukrywanie nakładki w **OBS / przechwytywaniu ekranu** (Win32 `SetWindowDisplayAffinity`).
+- **Produktywność, prywatność i dwujęzyczny interfejs (`PL`/`EN`)**:
+  - **Mouse Gaze Warp**: skok kursora myszy do miejsca wzroku po świadomym ruchu myszą (z progiem dystansu i cooldownem).
+  - **SmartBlur**: płynne przyciemnienie ekranu, gdy odwrócisz wzrok od monitora.
+  - Przełączanie języka **Polski / English** na żywo bez restartu aplikacji.
+- **Wyjścia dla gier i integracja z Windows (bez wymuszania autostartu)**:
+  - **OpenTrack UDP** (48-bajtowy pakiet `<6d`, domyślnie `127.0.0.1:4242`) oraz natywny **FreeTrack 2.0 / TrackIR** (`FT_SharedMem`) działające równolegle.
+  - Globalne skróty Win32 (`RegisterHotKey` / `WM_HOTKEY`) z interaktywnym rebindingiem (`F12`, `Shift+F12`, `F11`, `F10`), zasobnik systemowy (`QSystemTrayIcon`) oszczędzający CPU oraz profile wydajności (`Eco`, `Zbalansowany`, `Gaming`) + `Low Latency`.
 
 ---
 
@@ -39,7 +41,7 @@ Wymagany **Python 3.11–3.13** (zalecany 3.13 na Windows).
 pip install -r requirements.txt
 ```
 
-Lub instalacja jako pakiet z zależnościami deweloperskimi:
+Lub instalacja w trybie edytowalnym z zależnościami deweloperskimi:
 
 ```bash
 pip install -e ".[dev]"
@@ -52,11 +54,9 @@ Aplikacja korzysta z oficjalnego modelu Google MediaPipe Face Landmarker (`~3.75
 - Domyślna ścieżka lokalna: `app/models/face_landmarker.task` (lub `%APPDATA%\BeamEyeTrackerClone\models\face_landmarker.task`).
 - Model może zostać pobrany automatycznie przez `app/tracking/model_manager.py` lub ręcznie z:
   `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`
-- Jeśli plik modelu nie jest obecny, aplikacja automatycznie przełącza się na zapasowy silnik `HaarFaceTracker`.
+- Przy braku pliku modelu aplikacja płynnie przełącza się na zapasowy silnik `HaarFaceTracker`.
 
 ### 3. Uruchomienie aplikacji
-
-Z głównego katalogu repozytorium:
 
 ```bash
 python app/main.py
@@ -78,26 +78,35 @@ Dostępne flagi CLI:
 | `--screenshot <ścieżka.png>` | Zrzut ekranu głównego okna i automatyczne wyjście (tryb testowy) |
 | `--settings <ścieżka.json>` | Niestandardowa ścieżka pliku konfiguracji |
 
-### 4. Uruchomienie testów
+### 4. Testy i budowanie samodzielnego `.exe`
 
-Projekt posiada **68 testów jednostkowych** (kompatybilnych z `unittest` i `pytest`):
+Uruchomienie pełnego zestawu testów jednostkowych (`unittest` / `pytest`):
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
+Sprawdzenie gotowości zasobów i budowanie paczki Windows przez **PyInstaller**:
+
+```bash
+python scripts/build_exe.py --check-only
+python scripts/build_exe.py --onedir
+python scripts/build_exe.py --onefile
+```
+
+Lista ręcznych testów na fizycznej kamerce i w grach (dla gałęzi rozwojowej) znajduje się w `TESTING_TODO.md` (gdy obecny w gałęzi).
+
 ---
 
 ## Podłączenie do gier (np. Euro Truck Simulator 2)
 
-1. Uruchom **OpenTrack** i ustaw:
-   - **Input**: `UDP over network` (port `4242`).
-   - **Output**: `freetrack 2.0 Enhanced` (lub użyj bezpośrednio wbudowanego `FreeTrack 2.0 / FT_SharedMem` w zakładce `Połączenie z Grą`).
-2. W **Beam Eye Tracker Clone** przejdź do `FEATURES → Połączenie z Grą`, upewnij się że **OpenTrack UDP (`127.0.0.1:4242`)** jest aktywny i kliknij `Start` w OpenTrack.
-3. W grze (np. ETS2) użyj globalnego skrótu **`F12`**, aby wyśrodkować pozycję 6DoF, lub **`F11`**, aby wstrzymać/wznowić śledzenie.
+1. W **Beam Eye Tracker Clone** przejdź do `FEATURES → Kamera w Grze (6DoF)` i wybierz profil **`ETS2 / ATS (Symulator ciężarówki)`** (możesz go także przełączać prosto z ikony zasobnika).
+2. W `FEATURES → Połączenie z Grą` zostaw włączone **OpenTrack UDP (`127.0.0.1:4242`)** lub włącz natywny **FreeTrack 2.0 (`FT_SharedMem`)**.
+3. W **OpenTrack** ustaw Input `UDP over network` (port `4242`) oraz Output `freetrack 2.0 Enhanced` i kliknij `Start`.
+4. W grze używaj globalnych skrótów **`F12`** (wyśrodkowanie 6DoF) i **`F11`** (pauza/wznowienie).
 
 ---
 
 ## Dokumentacja techniczna
 
-Szczegółowa mapa architektury, niezmienniki matematyczne, pułapki implementacyjne (AI & Developer Technical Handoff) oraz plan prac (Etap 4) znajdują się w [`app/PROJECT_SUMMARY.md`](app/PROJECT_SUMMARY.md) oraz [`app/MECHANICS.md`](app/MECHANICS.md).
+Szczegółowa mapa modułów, niezmienniki matematyczne i techniczny handoff znajdują się w [`app/PROJECT_SUMMARY.md`](app/PROJECT_SUMMARY.md) oraz [`app/MECHANICS.md`](app/MECHANICS.md).

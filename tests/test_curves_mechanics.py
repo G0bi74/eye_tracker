@@ -9,7 +9,15 @@ from pathlib import Path
 
 from app.config.mechanics_loader import MECHANICS_KEYS, MechanicsConfig, load_mechanics
 from app.config.settings_store import AppSettings, AxisConfig, SIXDOF_AXES, apply_gaming_preset
-from app.core.curves import apply_curve, apply_pose_curves, compute_gaze_assist_angles
+from app.core.curves import (
+    apply_curve,
+    apply_pose_curves,
+    axis_input_output_limits,
+    compute_gaze_assist_angles,
+    default_control_points_for_axis,
+    evaluate_custom_curve,
+    sample_axis_curve,
+)
 from app.core.models import Pose6DoF
 
 
@@ -266,6 +274,97 @@ class TestResponseCurves(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             apply_gaming_preset(base, "unknown_preset")
+
+    def test_evaluate_custom_curve_symmetry_interpolation_hold_and_clamp(self) -> None:
+        pts = [(0.0, 0.0), (3.0, 0.0), (15.0, 45.0), (30.0, 90.0)]
+
+        # Deadzone & origin
+        self.assertEqual(evaluate_custom_curve(0.0, pts, 90.0), 0.0)
+        self.assertEqual(evaluate_custom_curve(2.5, pts, 90.0), 0.0)
+        self.assertEqual(evaluate_custom_curve(-3.0, pts, 90.0), 0.0)
+
+        # Piecewise-linear interpolation and odd symmetry f(-x) == -f(x)
+        self.assertAlmostEqual(evaluate_custom_curve(9.0, pts, 90.0), 22.5, places=9)
+        self.assertAlmostEqual(evaluate_custom_curve(-9.0, pts, 90.0), -22.5, places=9)
+        self.assertAlmostEqual(evaluate_custom_curve(22.5, pts, 90.0), 67.5, places=9)
+        self.assertAlmostEqual(evaluate_custom_curve(-22.5, pts, 90.0), -67.5, places=9)
+
+        # Flat hold beyond last control point
+        self.assertAlmostEqual(evaluate_custom_curve(45.0, pts, 90.0), 90.0, places=9)
+        self.assertAlmostEqual(evaluate_custom_curve(-45.0, pts, 90.0), -90.0, places=9)
+
+        # Auto-prepends (0, 0) when missing and clamps to max_output
+        no_origin = [(10.0, 20.0), (20.0, 120.0)]
+        self.assertAlmostEqual(evaluate_custom_curve(5.0, no_origin, 90.0), 10.0, places=9)
+        self.assertAlmostEqual(evaluate_custom_curve(20.0, no_origin, 90.0), 90.0, places=9)
+        self.assertAlmostEqual(evaluate_custom_curve(-20.0, no_origin, 90.0), -90.0, places=9)
+
+    def test_sample_axis_curve_and_default_control_points(self) -> None:
+        mechanics = load_mechanics()
+        settings = AppSettings.from_mechanics(mechanics)
+
+        # Rotational axis ("yaw")
+        self.assertEqual(axis_input_output_limits("yaw", mechanics), (45.0, 90.0))
+        xs_y, ys_y, max_in_y, max_out_y = sample_axis_curve("yaw", settings, mechanics, num_samples=50)
+        self.assertEqual(len(xs_y), 50)
+        self.assertEqual(len(ys_y), 50)
+        self.assertEqual(xs_y[0], 0.0)
+        self.assertAlmostEqual(xs_y[-1], 45.0, places=9)
+        self.assertEqual((max_in_y, max_out_y), (45.0, 90.0))
+        self.assertEqual(ys_y[0], 0.0)
+        self.assertGreater(ys_y[-1], 0.0)
+
+        starters_y = default_control_points_for_axis("yaw", settings, mechanics, num_points=5)
+        self.assertEqual(len(starters_y), 5)
+        self.assertEqual(starters_y[0], (0.0, 0.0))
+        self.assertAlmostEqual(starters_y[-1][0], 45.0, places=6)
+        self.assertTrue(all(starters_y[i][0] < starters_y[i + 1][0] for i in range(4)))
+
+        # Custom curve_points reflected in sample_axis_curve
+        settings.axis_configs["yaw"].curve_points = [(0.0, 0.0), (15.0, 60.0), (45.0, 90.0)]
+        _, ys_custom, _, _ = sample_axis_curve("yaw", settings, mechanics, num_samples=10)
+        self.assertAlmostEqual(ys_custom[-1], 90.0, places=9)
+
+        # Translational axis ("x")
+        self.assertEqual(axis_input_output_limits("x", mechanics), (30.0, 50.0))
+        starters_x = default_control_points_for_axis("x", settings, mechanics, num_points=5)
+        self.assertEqual(starters_x[0], (0.0, 0.0))
+        self.assertAlmostEqual(starters_x[-1][0], 30.0, places=6)
+        self.assertAlmostEqual(starters_x[-1][1], 30.0, places=6)
+
+        # Disabled axis samples to all zeros
+        settings.axis_configs["roll"].enabled = False
+        _, ys_dis, _, _ = sample_axis_curve("roll", settings, mechanics, num_samples=10)
+        self.assertEqual(ys_dis, [0.0] * 10)
+
+    def test_apply_pose_curves_with_custom_curve_points_invert_disabled_and_gaze_assist(self) -> None:
+        mechanics = load_mechanics()
+        settings = AppSettings.from_mechanics(mechanics)
+        settings.axis_configs["yaw"] = AxisConfig(
+            enabled=True, scale=1.0, invert=False, curve_points=[(0.0, 0.0), (10.0, 30.0), (30.0, 90.0)]
+        )
+        settings.axis_configs["pitch"] = AxisConfig(
+            enabled=True, scale=1.0, invert=True, curve_points=[(0.0, 0.0), (10.0, 20.0), (30.0, 60.0)]
+        )
+        settings.axis_configs["roll"] = AxisConfig(
+            enabled=False, scale=1.0, invert=False, curve_points=[(0.0, 0.0), (10.0, 25.0)]
+        )
+        settings.axis_configs["x"] = AxisConfig(
+            enabled=True, scale=1.0, invert=False, curve_points=[(0.0, 0.0), (10.0, 25.0)]
+        )
+
+        pose = Pose6DoF(x=10.0, yaw=10.0, pitch=10.0, roll=10.0, face_detected=True)
+        out = apply_pose_curves(pose, settings, mechanics)
+        self.assertAlmostEqual(out.yaw, 30.0, places=9)
+        self.assertAlmostEqual(out.pitch, -20.0, places=9)
+        self.assertEqual(out.roll, 0.0)
+        self.assertAlmostEqual(out.x, 25.0, places=9)
+
+        # Gaze-Assisted 6DoF combines cleanly on top of custom curve
+        settings.gaze_assisted_6dof = True
+        settings.gaze_assist_strength = 0.5
+        out_assist = apply_pose_curves(pose, settings, mechanics, gaze_screen_xy=(0.95, 0.50))
+        self.assertGreater(out_assist.yaw, 30.0)
 
 
 if __name__ == "__main__":

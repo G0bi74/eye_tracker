@@ -589,6 +589,51 @@ class TestSettingsStore(unittest.TestCase):
             self.assertAlmostEqual(reapplied.gaze_assist_strength, 0.58, places=9)
             self.assertAlmostEqual(reapplied.axis_configs["yaw"].scale, 1.60, places=9)
 
+    def test_etap4d_custom_curve_points_sanitization_roundtrip_and_custom_profiles(self) -> None:
+        import math
+        from app.config.profiles import apply_game_profile, save_custom_profile
+
+        # Sanitization: sorts unsorted, drops negative & non-finite, dedupes near-x (<1e-3), caps at 12
+        noisy_pts = [
+            [20.0, 60.0],
+            [-5.0, 10.0],
+            [5.0, -2.0],
+            [0.0, 0.0],
+            [10.0, 30.0],
+            [10.0004, 32.0],
+            [math.nan, 1.0],
+            [15.0, math.inf],
+        ]
+        cfg = AxisConfig.from_dict({"enabled": True, "scale": 1.0, "invert": False, "curve_points": noisy_pts})
+        self.assertEqual(cfg.curve_points, [(0.0, 0.0), (10.0004, 32.0), (20.0, 60.0)])
+
+        too_many = [[float(i * 2), float(i * 3)] for i in range(20)]
+        cfg_cap = AxisConfig.from_dict({"curve_points": too_many})
+        self.assertEqual(len(cfg_cap.curve_points), 12)
+
+        # Round-trip in settings.json AND preserved inside custom_profiles
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap4d_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            custom_curve = [(0.0, 0.0), (4.0, 2.0), (18.0, 50.0), (45.0, 90.0)]
+            settings = AppSettings()
+            settings.axis_configs["yaw"] = AxisConfig(
+                enabled=True, scale=1.0, invert=False, curve_points=custom_curve
+            )
+            with_prof, custom_id = save_custom_profile(settings, "Custom Curve Rig")
+            store.save(with_prof)
+
+            loaded = store.load()
+            self.assertEqual(loaded.axis_configs["yaw"].curve_points, custom_curve)
+
+            # Switch to default (clears custom curve), then re-apply custom profile -> curve returns!
+            reset_to_default = apply_game_profile(loaded, "default")
+            self.assertEqual(reset_to_default.axis_configs["yaw"].curve_points, [])
+            restored = apply_game_profile(reset_to_default, custom_id)
+            self.assertEqual(restored.axis_configs["yaw"].curve_points, custom_curve)
+
 
 if __name__ == "__main__":
     unittest.main()

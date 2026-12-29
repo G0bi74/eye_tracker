@@ -13,7 +13,15 @@ from app.core.calibration_math import (
     reject_outliers_mad,
     trim_saccade_samples,
 )
-from app.core.curves import apply_curve, apply_pose_curves, compute_gaze_assist_angles
+from app.core.curves import (
+    apply_curve,
+    apply_pose_curves,
+    axis_input_output_limits,
+    compute_gaze_assist_angles,
+    default_control_points_for_axis,
+    evaluate_custom_curve,
+    sample_axis_curve,
+)
 from app.core.filters import (
     GazeFixationFilter,
     OneEuroFilter,
@@ -62,18 +70,22 @@ __all__ = [
     "apply_gaze_calibration",
     "apply_pose_curves",
     "apply_recenter_offsets",
+    "axis_input_output_limits",
     "build_camera_matrix",
     "compute_gaze_assist_angles",
     "compute_iris_gaze_features",
     "compute_recenter_offsets",
     "create_gaze_screen_filter",
     "decompose_facial_matrix",
+    "default_control_points_for_axis",
     "euler_to_rotation_matrix",
+    "evaluate_custom_curve",
     "fit_gaze_calibration",
     "fit_vor_head_gains",
     "get_calibration_targets",
     "reject_outliers_mad",
     "rotation_matrix_to_euler",
+    "sample_axis_curve",
     "solve_head_pose_pnp",
     "trim_saccade_samples",
 ]

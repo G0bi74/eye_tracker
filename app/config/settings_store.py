@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -36,19 +37,57 @@ def default_hotkeys() -> dict[str, str]:
     return dict(DEFAULT_HOTKEYS)
 
 
+def _sanitize_curve_points(raw: Any, max_points: int = 12) -> list[tuple[float, float]]:
+    """Sanitize custom curve control points: finite >= 0 pairs, sorted by x, deduplicated."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    parsed: list[tuple[float, float]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        try:
+            x = float(item[0])
+            y = float(item[1])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        if x < 0.0 or y < 0.0:
+            continue
+        parsed.append((x, y))
+
+    if not parsed:
+        return []
+
+    parsed.sort(key=lambda pt: pt[0])
+    deduped: list[tuple[float, float]] = []
+    for x, y in parsed:
+        if deduped and abs(x - deduped[-1][0]) < 1e-3:
+            deduped[-1] = (x, y)
+        else:
+            deduped.append((x, y))
+        if len(deduped) >= max_points:
+            break
+    return deduped
+
+
 @dataclass
 class AxisConfig:
-    """Per-axis 6DoF gaming control: enable toggle, output scale ``[0.0..3.0]``, and inversion."""
+    """Per-axis 6DoF gaming control: enable toggle, output scale ``[0.0..3.0]``, inversion, and optional custom curve."""
 
     enabled: bool = True
     scale: float = 1.0
     invert: bool = False
+    curve_points: list[tuple[float, float]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": bool(self.enabled),
             "scale": max(0.0, min(3.0, float(self.scale))),
             "invert": bool(self.invert),
+            "curve_points": [
+                [float(x), float(y)] for x, y in _sanitize_curve_points(self.curve_points)
+            ],
         }
 
     @classmethod
@@ -64,7 +103,8 @@ class AxisConfig:
             scale = max(0.0, min(3.0, float(data.get("scale", defaults.scale))))
         except (TypeError, ValueError):
             scale = defaults.scale
-        return cls(enabled=enabled, scale=scale, invert=invert)
+        curve_points = _sanitize_curve_points(data.get("curve_points"))
+        return cls(enabled=enabled, scale=scale, invert=invert, curve_points=curve_points)
 
 
 def default_axis_configs() -> dict[str, AxisConfig]:

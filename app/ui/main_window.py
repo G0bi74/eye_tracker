@@ -86,6 +86,7 @@ from app.ui.calibration_wizard import (
     calibration_model_label,
     calibration_quality_label,
 )
+from app.ui.curve_editor import ResponseCurveEditorWidget
 from app.ui.gaze_overlay import GazeOverlayWindow
 from app.ui.smart_blur_overlay import SmartBlurOverlayWindow
 from app.ui.widgets import HeadOrientationGizmo, VideoPreviewWidget
@@ -1071,7 +1072,55 @@ class BeamEyeTrackerApp(QMainWindow):
 
         layout.addWidget(self.grp_basic_6dof)
 
-        # 4. Per-Axis 6DoF Tuning Grid
+        # 4. Interactive Response Curve Editor (6DoF)
+        lang = self.settings.language
+        self.grp_curve_editor = QGroupBox(tr("grp_curve_editor", lang))
+        curve_v = QVBoxLayout(self.grp_curve_editor)
+        curve_v.setSpacing(8)
+
+        curve_hdr = QHBoxLayout()
+        curve_hdr.setSpacing(8)
+
+        self.lbl_curve_axis = QLabel(tr("lbl_curve_axis", lang))
+        curve_hdr.addWidget(self.lbl_curve_axis)
+
+        self.cb_curve_axis = QComboBox()
+        for label_txt, axis_key in (
+            ("Yaw", "yaw"),
+            ("Pitch", "pitch"),
+            ("Roll", "roll"),
+            ("X", "x"),
+            ("Y", "y"),
+            ("Z", "z"),
+        ):
+            self.cb_curve_axis.addItem(label_txt, axis_key)
+        self.cb_curve_axis.currentIndexChanged.connect(self.on_curve_axis_changed)
+        curve_hdr.addWidget(self.cb_curve_axis)
+
+        self.lbl_curve_mode = QLabel()
+        self.lbl_curve_mode.setAlignment(Qt.AlignCenter)
+        curve_hdr.addWidget(self.lbl_curve_mode)
+
+        curve_hdr.addStretch()
+
+        self.btn_curve_reset = QPushButton(tr("btn_curve_reset", lang))
+        self.btn_curve_reset.clicked.connect(self.on_reset_curve)
+        curve_hdr.addWidget(self.btn_curve_reset)
+
+        curve_v.addLayout(curve_hdr)
+
+        self.curve_editor = ResponseCurveEditorWidget()
+        self.curve_editor.curve_changed.connect(self.on_curve_edited)
+        curve_v.addWidget(self.curve_editor)
+
+        self.lbl_curve_hint = QLabel(tr("lbl_curve_hint", lang))
+        self.lbl_curve_hint.setWordWrap(True)
+        self.lbl_curve_hint.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        curve_v.addWidget(self.lbl_curve_hint)
+
+        layout.addWidget(self.grp_curve_editor)
+
+        # 5. Per-Axis 6DoF Tuning Grid
         self.grp_axes = QGroupBox("Regulacja poszczególnych osi (6DoF)")
         axis_grid = QGridLayout(self.grp_axes)
         axis_grid.setHorizontalSpacing(12)
@@ -1130,6 +1179,8 @@ class BeamEyeTrackerApp(QMainWindow):
 
         layout.addWidget(self.grp_axes)
         layout.addStretch()
+
+        self._refresh_curve_editor()
 
         scroll.setWidget(content)
         return scroll
@@ -1763,6 +1814,11 @@ class BeamEyeTrackerApp(QMainWindow):
         self.lbl_eye_sens_title.setText(tr("lbl_eye_sens", lang))
         self.lbl_dz_title.setText(tr("lbl_deadzone", lang))
         self.lbl_smooth_title.setText(tr("lbl_smoothing", lang))
+        self.grp_curve_editor.setTitle(tr("grp_curve_editor", lang))
+        self.lbl_curve_axis.setText(tr("lbl_curve_axis", lang))
+        self.btn_curve_reset.setText(tr("btn_curve_reset", lang))
+        self.lbl_curve_hint.setText(tr("lbl_curve_hint", lang))
+        self._refresh_curve_editor()
         self.grp_axes.setTitle(tr("grp_axis_controls", lang))
         self.lbl_col_axis_en.setText(f"<b>{tr('col_axis_enable', lang)}</b>")
         self.lbl_col_axis_name.setText(f"<b>{tr('col_axis_name', lang)}</b>")
@@ -2250,6 +2306,72 @@ class BeamEyeTrackerApp(QMainWindow):
             chk_inv.setChecked(cfg.invert)
             chk_inv.blockSignals(False)
 
+        self._refresh_curve_editor()
+
+    def _selected_curve_axis(self) -> str:
+        if hasattr(self, "cb_curve_axis"):
+            ax = self.cb_curve_axis.currentData()
+            if isinstance(ax, str) and ax in self.settings.axis_configs:
+                return ax
+        return "yaw"
+
+    def _refresh_curve_mode_badge(self) -> None:
+        if not hasattr(self, "lbl_curve_mode"):
+            return
+        lang = self.settings.language
+        axis = self._selected_curve_axis()
+        cfg = self.settings.axis_configs.get(axis)
+        pts = cfg.curve_points if cfg is not None else []
+        if pts:
+            self.lbl_curve_mode.setText(
+                tr("lbl_curve_mode_custom", lang, count=len(pts))
+            )
+            self.lbl_curve_mode.setStyleSheet(
+                "background-color: #1e1b4b; color: #00e6a0; border: 1px solid #785ae6; "
+                "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+            )
+            self.btn_curve_reset.setEnabled(True)
+        else:
+            self.lbl_curve_mode.setText(tr("lbl_curve_mode_param", lang))
+            self.lbl_curve_mode.setStyleSheet(
+                "background-color: #1f2028; color: #a1a1aa; border: 1px solid #27272a; "
+                "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+            )
+            self.btn_curve_reset.setEnabled(False)
+
+    def _refresh_curve_editor(self) -> None:
+        if not hasattr(self, "curve_editor"):
+            return
+        axis = self._selected_curve_axis()
+        self.curve_editor.set_context(
+            axis,
+            self.settings,
+            self.mechanics,
+            lang=self.settings.language,
+        )
+        self._refresh_curve_mode_badge()
+
+    def on_curve_axis_changed(self, index: int) -> None:
+        self._refresh_curve_editor()
+
+    @Slot(str, list)
+    def on_curve_edited(self, axis: str, points: list) -> None:
+        cfg = self.settings.axis_configs.get(axis)
+        if cfg is None:
+            return
+        cfg.curve_points = [(float(px), float(py)) for px, py in points]
+        self._refresh_curve_mode_badge()
+        self._push_worker_settings()
+
+    def on_reset_curve(self) -> None:
+        axis = self._selected_curve_axis()
+        cfg = self.settings.axis_configs.get(axis)
+        if cfg is None:
+            return
+        cfg.curve_points = []
+        self._refresh_curve_editor()
+        self._push_worker_settings()
+
     def apply_preset(self, preset_name: str) -> None:
         try:
             self.settings = apply_game_profile(self.settings, preset_name)
@@ -2298,6 +2420,7 @@ class BeamEyeTrackerApp(QMainWindow):
         cfg.enabled = bool(chk_en.isChecked())
         cfg.scale = max(0.0, min(3.0, float(spin_scale.value())))
         cfg.invert = bool(chk_inv.isChecked())
+        self._refresh_curve_editor()
         self._push_worker_settings()
 
     def on_pick_overlay_color(self) -> None:
@@ -2440,6 +2563,7 @@ class BeamEyeTrackerApp(QMainWindow):
         sens = float(value) / 100.0
         self.lbl_h_sens.setText(f"{sens:.2f}x")
         self.settings.head_sensitivity = sens
+        self._refresh_curve_editor()
         self._push_worker_settings()
 
     def on_eye_sensitivity_changed(self, value: int) -> None:
@@ -2452,6 +2576,7 @@ class BeamEyeTrackerApp(QMainWindow):
         dz = float(value) / 10.0
         self.lbl_dz.setText(f"{dz:.1f}°")
         self.settings.deadzone_rot = dz
+        self._refresh_curve_editor()
         self._push_worker_settings()
 
     def on_smoothing_changed(self, value: int) -> None:
@@ -2697,6 +2822,13 @@ class BeamEyeTrackerApp(QMainWindow):
                 f"Y:     {filtered_pose.y:+6.1f} cm\n"
                 f"Z:     {filtered_pose.z:+6.1f} cm"
             )
+
+            if hasattr(self, "curve_editor") and self.curve_editor.isVisible():
+                curve_ax = self._selected_curve_axis()
+                self.curve_editor.set_live_point(
+                    abs(float(getattr(raw_pose, curve_ax, 0.0))),
+                    abs(float(getattr(filtered_pose, curve_ax, 0.0))),
+                )
 
         self.broadcaster.send_pose(
             filtered_pose,
