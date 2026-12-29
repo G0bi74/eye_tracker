@@ -10,7 +10,9 @@ during blinks, and supports multi-monitor placement via ``screen_index``.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import sys
 import time
 from typing import Optional
 
@@ -35,6 +37,10 @@ class GazeOverlayWindow(QWidget):
     TAU_LOCKED_SEC: float = 0.10
     TAU_UNLOCKED_SEC: float = 0.038
     STOP_EPSILON: float = 0.0005
+
+    WDA_NONE: int = 0x00000000
+    WDA_MONITOR: int = 0x00000001
+    WDA_EXCLUDEFROMCAPTURE: int = 0x00000011
 
     def __init__(
         self,
@@ -66,6 +72,7 @@ class GazeOverlayWindow(QWidget):
         self._last_anim_time: float = time.monotonic()
 
         self.visible_enabled: bool = False
+        self.hide_from_capture: bool = False
         self.screen_index: int = 0
         self.calibration_profile: CalibrationProfile = (
             calibration_profile
@@ -149,6 +156,42 @@ class GazeOverlayWindow(QWidget):
         if self.visible_enabled:
             self.update()
 
+    def set_hide_from_capture(self, enabled: bool) -> bool:
+        """Exclude the overlay window from OBS / screen capture on Windows.
+
+        Uses Win32 ``SetWindowDisplayAffinity`` with ``WDA_EXCLUDEFROMCAPTURE``
+        (falling back to ``WDA_MONITOR`` on older Windows 10 builds). Safe no-op
+        returning ``False`` on non-Windows platforms or if the HWND is unavailable.
+        """
+        self.hide_from_capture = bool(enabled)
+        if sys.platform != "win32":
+            return False
+
+        try:
+            hwnd = int(self.winId())
+            if hwnd == 0:
+                return False
+            user32 = ctypes.windll.user32
+            user32.SetWindowDisplayAffinity.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            user32.SetWindowDisplayAffinity.restype = ctypes.c_int
+            if self.hide_from_capture:
+                ok = bool(
+                    user32.SetWindowDisplayAffinity(
+                        hwnd, self.WDA_EXCLUDEFROMCAPTURE
+                    )
+                )
+                if not ok:
+                    ok = bool(
+                        user32.SetWindowDisplayAffinity(hwnd, self.WDA_MONITOR)
+                    )
+                return ok
+            return bool(user32.SetWindowDisplayAffinity(hwnd, self.WDA_NONE))
+        except Exception:
+            return False
+
     def set_overlay_visible(self, enabled: bool) -> None:
         """Explicitly show or hide the overlay window and manage the 60 Hz timer."""
         self.visible_enabled = bool(enabled)
@@ -157,6 +200,8 @@ class GazeOverlayWindow(QWidget):
             if not self._anim_timer.isActive():
                 self._anim_timer.start()
             self.show()
+            if self.hide_from_capture:
+                self.set_hide_from_capture(True)
             self.update()
         else:
             self._anim_timer.stop()
@@ -167,7 +212,7 @@ class GazeOverlayWindow(QWidget):
         settings: AppSettings,
         allow_show: bool = True,
     ) -> None:
-        """Sync geometry, appearance, smoothing, calibration, and visibility."""
+        """Sync geometry, appearance, smoothing, calibration, capture affinity, and visibility."""
         self.set_screen_index(settings.overlay_screen_index)
         self.set_appearance(
             radius=settings.overlay_radius,
@@ -176,7 +221,10 @@ class GazeOverlayWindow(QWidget):
         )
         self.set_smoothing(settings.smoothing)
         self.set_calibration_profile(settings.calibration)
+        self.hide_from_capture = bool(settings.overlay_hide_from_capture)
         self.set_overlay_visible(bool(settings.overlay_enabled and allow_show))
+        if allow_show:
+            self.set_hide_from_capture(self.hide_from_capture)
 
     def set_normalized_gaze(self, sx: float, sy: float) -> None:
         """Set displayed and target normalized screen coordinates immediately."""

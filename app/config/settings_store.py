@@ -17,6 +17,8 @@ VALID_CAMERA_POSITIONS: tuple[str, ...] = ("top", "bottom", "left", "right")
 VALID_TRACKER_BACKENDS: tuple[str, ...] = ("mediapipe", "haar")
 VALID_CALIBRATION_POINTS: tuple[int, ...] = (5, 9)
 VALID_PERFORMANCE_PROFILES: tuple[str, ...] = ("eco", "balanced", "gaming")
+SIXDOF_AXES: tuple[str, ...] = ("yaw", "pitch", "roll", "x", "y", "z")
+VALID_GAMING_PRESETS: tuple[str, ...] = ("default", "ets2", "flight")
 DEFAULT_HOTKEYS: dict[str, str] = {
     "recenter_6dof": "F12",
     "recenter_gaze": "Shift+F12",
@@ -30,6 +32,42 @@ SETTINGS_FILENAME: str = "settings.json"
 def default_hotkeys() -> dict[str, str]:
     """Return a fresh copy of the default action -> key sequence hotkey map."""
     return dict(DEFAULT_HOTKEYS)
+
+
+@dataclass
+class AxisConfig:
+    """Per-axis 6DoF gaming control: enable toggle, output scale ``[0.0..3.0]``, and inversion."""
+
+    enabled: bool = True
+    scale: float = 1.0
+    invert: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "scale": max(0.0, min(3.0, float(self.scale))),
+            "invert": bool(self.invert),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict[str, Any]]) -> AxisConfig:
+        if not isinstance(data, dict):
+            return cls()
+        defaults = cls()
+        raw_enabled = data.get("enabled", defaults.enabled)
+        enabled = bool(raw_enabled) if isinstance(raw_enabled, (bool, int)) else defaults.enabled
+        raw_invert = data.get("invert", defaults.invert)
+        invert = bool(raw_invert) if isinstance(raw_invert, (bool, int)) else defaults.invert
+        try:
+            scale = max(0.0, min(3.0, float(data.get("scale", defaults.scale))))
+        except (TypeError, ValueError):
+            scale = defaults.scale
+        return cls(enabled=enabled, scale=scale, invert=invert)
+
+
+def default_axis_configs() -> dict[str, AxisConfig]:
+    """Return default 1:1 enabled ``AxisConfig`` map for all 6DoF axes."""
+    return {axis: AxisConfig() for axis in SIXDOF_AXES}
 
 
 def get_default_settings_path() -> Path:
@@ -64,12 +102,21 @@ class AppSettings:
     curve_exponent: float = 1.4
     smoothing: float = 0.5
 
+    # Gaze-Assisted 6DoF (Extended View) & per-axis 6DoF configuration
+    gaze_assisted_6dof: bool = False
+    gaze_assist_strength: float = 0.35
+    gaze_assist_deadzone: float = 0.12
+    gaze_assist_max_yaw_deg: float = 25.0
+    gaze_assist_max_pitch_deg: float = 12.0
+    axis_configs: dict[str, AxisConfig] = field(default_factory=default_axis_configs)
+
     # Gaze overlay settings
     overlay_enabled: bool = True
     overlay_radius: int = 45
     overlay_alpha: int = 180
     overlay_color_rgb: tuple[int, int, int] = (120, 90, 230)
     overlay_screen_index: int = 0
+    overlay_hide_from_capture: bool = False
 
     # OpenTrack UDP & FreeTrack 2.0 output settings
     udp_enabled: bool = True
@@ -120,11 +167,25 @@ class AppSettings:
             "deadzone_rot": float(self.deadzone_rot),
             "curve_exponent": float(self.curve_exponent),
             "smoothing": float(self.smoothing),
+            "gaze_assisted_6dof": bool(self.gaze_assisted_6dof),
+            "gaze_assist_strength": max(0.0, min(1.0, float(self.gaze_assist_strength))),
+            "gaze_assist_deadzone": max(0.0, min(0.40, float(self.gaze_assist_deadzone))),
+            "gaze_assist_max_yaw_deg": max(0.0, min(60.0, float(self.gaze_assist_max_yaw_deg))),
+            "gaze_assist_max_pitch_deg": max(0.0, min(35.0, float(self.gaze_assist_max_pitch_deg))),
+            "axis_configs": {
+                axis: (
+                    self.axis_configs[axis].to_dict()
+                    if isinstance(self.axis_configs, dict) and axis in self.axis_configs
+                    else AxisConfig().to_dict()
+                )
+                for axis in SIXDOF_AXES
+            },
             "overlay_enabled": bool(self.overlay_enabled),
             "overlay_radius": int(self.overlay_radius),
             "overlay_alpha": int(self.overlay_alpha),
             "overlay_color_rgb": [int(c) for c in self.overlay_color_rgb[:3]],
             "overlay_screen_index": int(self.overlay_screen_index),
+            "overlay_hide_from_capture": bool(self.overlay_hide_from_capture),
             "udp_enabled": bool(self.udp_enabled),
             "udp_host": str(self.udp_host),
             "udp_port": int(self.udp_port),
@@ -219,6 +280,13 @@ class AppSettings:
                 else:
                     hotkeys[action] = default_seq
 
+        axis_configs = default_axis_configs()
+        raw_axes = data.get("axis_configs")
+        if isinstance(raw_axes, dict):
+            for axis in SIXDOF_AXES:
+                if axis in raw_axes:
+                    axis_configs[axis] = AxisConfig.from_dict(raw_axes.get(axis))
+
         return cls(
             camera_index=_int("camera_index", defaults.camera_index, 0, 32),
             fps=_int("fps", defaults.fps, 5, 240),
@@ -236,11 +304,28 @@ class AppSettings:
             deadzone_rot=_float("deadzone_rot", defaults.deadzone_rot, 0.0, 30.0),
             curve_exponent=_float("curve_exponent", defaults.curve_exponent, 0.5, 4.0),
             smoothing=_float("smoothing", defaults.smoothing, 0.0, 1.0),
+            gaze_assisted_6dof=_bool("gaze_assisted_6dof", defaults.gaze_assisted_6dof),
+            gaze_assist_strength=_float(
+                "gaze_assist_strength", defaults.gaze_assist_strength, 0.0, 1.0
+            ),
+            gaze_assist_deadzone=_float(
+                "gaze_assist_deadzone", defaults.gaze_assist_deadzone, 0.0, 0.40
+            ),
+            gaze_assist_max_yaw_deg=_float(
+                "gaze_assist_max_yaw_deg", defaults.gaze_assist_max_yaw_deg, 0.0, 60.0
+            ),
+            gaze_assist_max_pitch_deg=_float(
+                "gaze_assist_max_pitch_deg", defaults.gaze_assist_max_pitch_deg, 0.0, 35.0
+            ),
+            axis_configs=axis_configs,
             overlay_enabled=_bool("overlay_enabled", defaults.overlay_enabled),
             overlay_radius=_int("overlay_radius", defaults.overlay_radius, 8, 250),
             overlay_alpha=_int("overlay_alpha", defaults.overlay_alpha, 10, 255),
             overlay_color_rgb=rgb,
             overlay_screen_index=_int("overlay_screen_index", defaults.overlay_screen_index, 0, 16),
+            overlay_hide_from_capture=_bool(
+                "overlay_hide_from_capture", defaults.overlay_hide_from_capture
+            ),
             udp_enabled=_bool("udp_enabled", defaults.udp_enabled),
             udp_host=udp_host,
             udp_port=_int("udp_port", defaults.udp_port, 1, 65535),
@@ -252,6 +337,72 @@ class AppSettings:
             hotkeys=hotkeys,
             calibration=CalibrationProfile.from_dict(data.get("calibration")),
         )
+
+
+def apply_gaming_preset(settings: AppSettings, preset_name: str) -> AppSettings:
+    """Return a copy of ``settings`` updated with a named 6DoF gaming preset.
+
+    Supported presets:
+    - ``"ets2"``: Euro Truck Simulator 2 / driving (Extended View + level horizon ``roll`` off)
+    - ``"flight"``: Flight sims (MSFS / DCS — full 6DoF + wider pitch Extended View)
+    - ``"default"``: Neutral 1:1 head tracking (Extended View off, all axes 1.0)
+    """
+    key = str(preset_name).strip().lower()
+    if key not in VALID_GAMING_PRESETS:
+        raise ValueError(
+            f"Unsupported gaming preset {preset_name!r}; expected one of {VALID_GAMING_PRESETS}"
+        )
+
+    updated = AppSettings.from_dict(settings.to_dict())
+
+    if key == "ets2":
+        updated.gaze_assisted_6dof = True
+        updated.gaze_assist_strength = 0.45
+        updated.gaze_assist_deadzone = 0.14
+        updated.gaze_assist_max_yaw_deg = 28.0
+        updated.gaze_assist_max_pitch_deg = 10.0
+        updated.head_sensitivity = 1.15
+        updated.deadzone_rot = 1.8
+        updated.smoothing = 0.50
+        updated.lost_face_mode = "hold"
+        updated.axis_configs = {
+            "yaw": AxisConfig(True, 1.35, False),
+            "pitch": AxisConfig(True, 0.85, False),
+            "roll": AxisConfig(False, 0.0, False),
+            "x": AxisConfig(True, 0.50, False),
+            "y": AxisConfig(True, 0.50, False),
+            "z": AxisConfig(True, 0.50, False),
+        }
+    elif key == "flight":
+        updated.gaze_assisted_6dof = True
+        updated.gaze_assist_strength = 0.35
+        updated.gaze_assist_deadzone = 0.10
+        updated.gaze_assist_max_yaw_deg = 25.0
+        updated.gaze_assist_max_pitch_deg = 18.0
+        updated.head_sensitivity = 1.25
+        updated.deadzone_rot = 1.2
+        updated.smoothing = 0.40
+        updated.lost_face_mode = "hold"
+        updated.axis_configs = {
+            "yaw": AxisConfig(True, 1.20, False),
+            "pitch": AxisConfig(True, 1.10, False),
+            "roll": AxisConfig(True, 0.75, False),
+            "x": AxisConfig(True, 0.90, False),
+            "y": AxisConfig(True, 0.90, False),
+            "z": AxisConfig(True, 0.90, False),
+        }
+    else:
+        updated.gaze_assisted_6dof = False
+        updated.gaze_assist_strength = 0.35
+        updated.gaze_assist_deadzone = 0.12
+        updated.gaze_assist_max_yaw_deg = 25.0
+        updated.gaze_assist_max_pitch_deg = 12.0
+        updated.head_sensitivity = 1.0
+        updated.deadzone_rot = 2.0
+        updated.smoothing = 0.50
+        updated.axis_configs = default_axis_configs()
+
+    return updated
 
 
 def load_settings(

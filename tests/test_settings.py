@@ -9,7 +9,9 @@ from pathlib import Path
 from app.config.mechanics_loader import load_mechanics
 from app.config.settings_store import (
     DEFAULT_HOTKEYS,
+    SIXDOF_AXES,
     AppSettings,
+    AxisConfig,
     SettingsStore,
     load_settings,
     save_settings,
@@ -424,6 +426,71 @@ class TestSettingsStore(unittest.TestCase):
         self.assertEqual(sanitized.hotkeys["recenter_gaze"], DEFAULT_HOTKEYS["recenter_gaze"])
         self.assertEqual(sanitized.hotkeys["toggle_pause"], DEFAULT_HOTKEYS["toggle_pause"])
         self.assertEqual(sanitized.hotkeys["toggle_overlay"], DEFAULT_HOTKEYS["toggle_overlay"])
+
+    def test_etap4a_gaze_assist_axis_configs_and_obs_hide_roundtrip(self) -> None:
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap4a_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            axes = {
+                "yaw": AxisConfig(enabled=True, scale=1.35, invert=False),
+                "pitch": AxisConfig(enabled=True, scale=0.85, invert=True),
+                "roll": AxisConfig(enabled=False, scale=0.0, invert=False),
+                "x": AxisConfig(enabled=True, scale=0.50, invert=False),
+                "y": AxisConfig(enabled=True, scale=0.60, invert=True),
+                "z": AxisConfig(enabled=True, scale=0.75, invert=False),
+            }
+            settings = AppSettings(
+                gaze_assisted_6dof=True,
+                gaze_assist_strength=0.45,
+                gaze_assist_deadzone=0.14,
+                gaze_assist_max_yaw_deg=28.0,
+                gaze_assist_max_pitch_deg=15.0,
+                axis_configs=axes,
+                overlay_hide_from_capture=True,
+            )
+
+            store.save(settings)
+            loaded = store.load()
+
+            self.assertIs(loaded.gaze_assisted_6dof, True)
+            self.assertAlmostEqual(loaded.gaze_assist_strength, 0.45, places=9)
+            self.assertAlmostEqual(loaded.gaze_assist_deadzone, 0.14, places=9)
+            self.assertAlmostEqual(loaded.gaze_assist_max_yaw_deg, 28.0, places=9)
+            self.assertAlmostEqual(loaded.gaze_assist_max_pitch_deg, 15.0, places=9)
+            self.assertIs(loaded.overlay_hide_from_capture, True)
+            self.assertEqual(set(loaded.axis_configs.keys()), set(SIXDOF_AXES))
+            for axis, expected_cfg in axes.items():
+                actual = loaded.axis_configs[axis]
+                self.assertEqual(actual.enabled, expected_cfg.enabled)
+                self.assertAlmostEqual(actual.scale, expected_cfg.scale, places=9)
+                self.assertEqual(actual.invert, expected_cfg.invert)
+
+        # Clamping & partial axis_configs auto-fill validation
+        clamped = AppSettings.from_dict(
+            {
+                "gaze_assist_strength": 2.5,
+                "gaze_assist_deadzone": 0.90,
+                "gaze_assist_max_yaw_deg": 120.0,
+                "gaze_assist_max_pitch_deg": 80.0,
+                "axis_configs": {
+                    "yaw": {"enabled": True, "scale": 9.5, "invert": True},
+                    "roll": {"enabled": False, "scale": -2.0, "invert": False},
+                },
+            },
+            mechanics=mechanics,
+        )
+        self.assertAlmostEqual(clamped.gaze_assist_strength, 1.0, places=9)
+        self.assertAlmostEqual(clamped.gaze_assist_deadzone, 0.40, places=9)
+        self.assertAlmostEqual(clamped.gaze_assist_max_yaw_deg, 60.0, places=9)
+        self.assertAlmostEqual(clamped.gaze_assist_max_pitch_deg, 35.0, places=9)
+        self.assertEqual(set(clamped.axis_configs.keys()), set(SIXDOF_AXES))
+        self.assertAlmostEqual(clamped.axis_configs["yaw"].scale, 3.0, places=9)
+        self.assertTrue(clamped.axis_configs["yaw"].invert)
+        self.assertAlmostEqual(clamped.axis_configs["roll"].scale, 0.0, places=9)
+        self.assertFalse(clamped.axis_configs["roll"].enabled)
+        self.assertAlmostEqual(clamped.axis_configs["pitch"].scale, 1.0, places=9)
 
 
 if __name__ == "__main__":

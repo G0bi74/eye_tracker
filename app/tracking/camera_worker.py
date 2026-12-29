@@ -21,9 +21,13 @@ from PySide6.QtGui import QImage
 
 from app.config.mechanics_loader import MechanicsConfig, load_mechanics
 from app.config.settings_store import AppSettings
-from app.core.calibration_math import apply_recenter_offsets, compute_recenter_offsets
+from app.core.calibration_math import (
+    apply_gaze_calibration,
+    apply_recenter_offsets,
+    compute_recenter_offsets,
+)
 from app.core.curves import apply_pose_curves
-from app.core.filters import PoseFilterBank
+from app.core.filters import OneEuroFilter, PoseFilterBank
 from app.core.head_pose_math import apply_camera_mount_compensation
 from app.core.models import Point2DF, Pose6DoF, default_recenter_offsets
 from app.tracking.base import BaseTracker
@@ -338,6 +342,23 @@ class CameraWorker(QThread):
             mechanics=self._mechanics,
             smoothing=_effective_smoothing(self._settings),
         )
+        # Lightweight 1-Euro smoothing for Gaze-Assisted 6DoF (Extended View)
+        self._gaze_assist_sx_filter: OneEuroFilter = OneEuroFilter(
+            min_cutoff=1.2,
+            beta=0.45,
+            adaptive_importance=0.4,
+            steady_speed_ref=0.35,
+        )
+        self._gaze_assist_sy_filter: OneEuroFilter = OneEuroFilter(
+            min_cutoff=1.2,
+            beta=0.45,
+            adaptive_importance=0.4,
+            steady_speed_ref=0.35,
+        )
+        self._last_gaze_assist_xy: tuple[float, float] = (0.5, 0.5)
+        self._applied_calib_signature: dict[str, object] = (
+            self._settings.calibration.to_dict()
+        )
 
         # Mutex protecting all cross-thread state and pending commands
         self._mutex: QMutex = QMutex()
@@ -531,6 +552,11 @@ class CameraWorker(QThread):
             self.tracker_changed.emit(active_id, tracker_display_label(active_id))
         return tracker
 
+    def _reset_gaze_assist_state(self) -> None:
+        self._gaze_assist_sx_filter.reset()
+        self._gaze_assist_sy_filter.reset()
+        self._last_gaze_assist_xy = (0.5, 0.5)
+
     def _switch_tracker(self, backend: str) -> None:
         requested = (backend or "mediapipe").strip().lower()
         self._desired_tracker_backend = requested
@@ -543,6 +569,7 @@ class CameraWorker(QThread):
         self._tracker = tracker
         self._tracker_backend_id = active_id
         self._filter_bank.reset()
+        self._reset_gaze_assist_state()
         self._prev_face_detected = False
         self._frame_counter = 0
         self._has_tracker_pose = False
@@ -579,6 +606,7 @@ class CameraWorker(QThread):
         self._ensure_tracker(emit_signal=True)
         self._reset_tracker_state()
         self._filter_bank.reset()
+        self._reset_gaze_assist_state()
         self._prev_face_detected = False
         self._frame_counter = 0
         self._has_tracker_pose = False
@@ -634,6 +662,7 @@ class CameraWorker(QThread):
         self._ensure_tracker(emit_signal=True)
         self._reset_tracker_state()
         self._filter_bank.reset()
+        self._reset_gaze_assist_state()
         self._prev_face_detected = False
         self._frame_counter = 0
         self._has_tracker_pose = False
@@ -671,6 +700,7 @@ class CameraWorker(QThread):
         self._is_connected = True
         self._reset_tracker_state()
         self._filter_bank.reset()
+        self._reset_gaze_assist_state()
         self._prev_face_detected = False
         self._frame_counter = 0
         self._has_tracker_pose = False
@@ -767,6 +797,10 @@ class CameraWorker(QThread):
 
         if settings_dirty:
             self._filter_bank.set_smoothing(_effective_smoothing(settings_snap))
+            calib_sig = settings_snap.calibration.to_dict()
+            if calib_sig != self._applied_calib_signature:
+                self._applied_calib_signature = calib_sig
+                self._reset_gaze_assist_state()
             new_profile = str(settings_snap.performance_profile).strip().lower()
             req_w, req_h, _, _ = _profile_capture_config(new_profile)
             target_cam_fps = _effective_target_fps(settings_snap.fps, new_profile)
@@ -895,12 +929,14 @@ class CameraWorker(QThread):
             with QMutexLocker(self._mutex):
                 self._recenter_offsets = dict(pending_recenter_offsets)
             self._filter_bank.reset()
+            self._reset_gaze_assist_state()
 
         if pending_reset_recenter:
             new_offsets = default_recenter_offsets()
             with QMutexLocker(self._mutex):
                 self._recenter_offsets = dict(new_offsets)
             self._filter_bank.reset()
+            self._reset_gaze_assist_state()
             self.recenter_applied.emit(new_offsets)
 
         if pending_recenter:
@@ -909,9 +945,11 @@ class CameraWorker(QThread):
                 with QMutexLocker(self._mutex):
                     self._recenter_offsets = dict(new_offsets)
                 self._filter_bank.reset()
+                self._reset_gaze_assist_state()
                 self.recenter_applied.emit(dict(new_offsets))
             else:
                 self._filter_bank.reset()
+                self._reset_gaze_assist_state()
 
         return settings_snap, True, preview_enabled
 
@@ -1155,10 +1193,11 @@ class CameraWorker(QThread):
                 frame_bgr, raw_pose = acquired
                 self._last_raw_pose = raw_pose.copy()
 
-                # Pipeline: raw_pose -> mount compensation -> recenter -> curves -> 1-Euro filter bank
+                # Pipeline: raw_pose -> mount compensation -> recenter -> curves (+ Gaze-Assisted 6DoF) -> 1-Euro filter bank
                 if raw_pose.face_detected:
                     if not self._prev_face_detected:
                         self._filter_bank.reset()
+                        self._reset_gaze_assist_state()
                     self._prev_face_detected = True
 
                     mount_pose = apply_camera_mount_compensation(
@@ -1172,11 +1211,52 @@ class CameraWorker(QThread):
                         offsets_snap = dict(self._recenter_offsets)
 
                     recentered = apply_recenter_offsets(mount_pose, offsets_snap)
+
+                    gaze_screen_xy: Optional[tuple[float, float]] = None
+                    if (
+                        settings_snap.gaze_assisted_6dof
+                        and settings_snap.eye_tracking_enabled
+                    ):
+                        if not raw_pose.is_blinking:
+                            active_prof = (
+                                settings_snap.calibration
+                                if settings_snap.calibration.calibrated
+                                else None
+                            )
+                            raw_sx, raw_sy = apply_gaze_calibration(
+                                raw_pose.gaze_x,
+                                raw_pose.gaze_y,
+                                active_prof,
+                                clamp=True,
+                                yaw=raw_pose.yaw,
+                                pitch=raw_pose.pitch,
+                                eye_x=raw_pose.eye_gaze_x,
+                                eye_y=raw_pose.eye_gaze_y,
+                                blend_x=raw_pose.blend_gaze_x,
+                                blend_y=raw_pose.blend_gaze_y,
+                            )
+                            smooth_sx = self._gaze_assist_sx_filter.filter(
+                                loop_start, raw_sx
+                            )
+                            smooth_sy = self._gaze_assist_sy_filter.filter(
+                                loop_start, raw_sy
+                            )
+                            self._last_gaze_assist_xy = (
+                                max(0.0, min(1.0, float(smooth_sx))),
+                                max(0.0, min(1.0, float(smooth_sy))),
+                            )
+                        gaze_screen_xy = self._last_gaze_assist_xy
+
                     curved = apply_pose_curves(
-                        recentered, settings_snap, self._mechanics
+                        recentered,
+                        settings_snap,
+                        self._mechanics,
+                        gaze_screen_xy=gaze_screen_xy,
                     )
                     filtered_pose = self._filter_bank.filter_pose(loop_start, curved)
                 else:
+                    if self._prev_face_detected:
+                        self._reset_gaze_assist_state()
                     self._prev_face_detected = False
                     self._last_mount_pose = raw_pose.copy()
                     filtered_pose = raw_pose.copy()

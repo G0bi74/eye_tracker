@@ -13,7 +13,7 @@ from app.core.calibration_math import (
     reject_outliers_mad,
     trim_saccade_samples,
 )
-from app.core.curves import apply_curve, apply_pose_curves
+from app.core.curves import apply_curve, apply_pose_curves, compute_gaze_assist_angles
 from app.core.filters import (
     GazeFixationFilter,
     OneEuroFilter,
@@ -61,6 +61,7 @@ __all__ = [
     "apply_pose_curves",
     "apply_recenter_offsets",
     "build_camera_matrix",
+    "compute_gaze_assist_angles",
     "compute_iris_gaze_features",
     "compute_recenter_offsets",
     "create_gaze_screen_filter",

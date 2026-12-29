@@ -28,7 +28,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -51,10 +53,12 @@ from PySide6.QtWidgets import (
 
 from app.config.mechanics_loader import MechanicsConfig, load_mechanics
 from app.config.settings_store import (
+    SIXDOF_AXES,
     VALID_PERFORMANCE_PROFILES,
     VALID_TRACKER_BACKENDS,
     AppSettings,
     SettingsStore,
+    apply_gaming_preset,
     default_hotkeys,
 )
 from app.core.calibration_math import apply_gaze_calibration
@@ -187,6 +191,9 @@ class BeamEyeTrackerApp(QMainWindow):
         self._local_shortcuts: dict[str, QShortcut] = {}
         self._hotkey_edits: dict[str, QKeySequenceEdit] = {}
         self._hotkey_status_labels: dict[str, QLabel] = {}
+        self._axis_controls: dict[
+            str, tuple[QCheckBox, QDoubleSpinBox, QCheckBox]
+        ] = {}
         self.tray_icon: Optional[QSystemTrayIcon] = None
         self.act_tray_pause: Optional[QAction] = None
         self.act_tray_overlay: Optional[QAction] = None
@@ -310,7 +317,7 @@ class BeamEyeTrackerApp(QMainWindow):
                 margin-bottom: -5px;
                 border-radius: 8px;
             }
-            QComboBox, QLineEdit, QSpinBox, QKeySequenceEdit {
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QKeySequenceEdit {
                 background-color: #1f2024;
                 border: 1px solid #3f3f46;
                 border-radius: 6px;
@@ -806,10 +813,115 @@ class BeamEyeTrackerApp(QMainWindow):
         return w
 
     def create_ingame_subtab(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
-        layout.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(10)
+
+        # 1. Quick Gaming Presets
+        grp_presets = QGroupBox("Szybkie presety gier")
+        preset_layout = QHBoxLayout(grp_presets)
+        preset_layout.setSpacing(8)
+
+        btn_ets2 = QPushButton("Preset: ETS2 / Jazda")
+        btn_ets2.setObjectName("PrimaryBtn")
+        btn_ets2.clicked.connect(lambda: self.apply_preset("ets2"))
+        preset_layout.addWidget(btn_ets2)
+
+        btn_flight = QPushButton("Preset: Lot (MSFS/DCS)")
+        btn_flight.clicked.connect(lambda: self.apply_preset("flight"))
+        preset_layout.addWidget(btn_flight)
+
+        btn_default = QPushButton("Domyślne 1:1")
+        btn_default.clicked.connect(lambda: self.apply_preset("default"))
+        preset_layout.addWidget(btn_default)
+
+        layout.addWidget(grp_presets)
+
+        # 2. Gaze-Assisted 6DoF (Extended View)
+        grp_ext = QGroupBox("Gaze-Assisted 6DoF (Extended View — Oczy + Głowa)")
+        ext_layout = QVBoxLayout(grp_ext)
+        ext_layout.setSpacing(8)
+
+        self.chk_gaze_assist = QCheckBox(
+            "Domieszaj ruch oczu do kamery w grze (Extended View)"
+        )
+        self.chk_gaze_assist.setChecked(self.settings.gaze_assisted_6dof)
+        self.chk_gaze_assist.toggled.connect(self.on_gaze_assist_toggled)
+        ext_layout.addWidget(self.chk_gaze_assist)
+
+        ext_layout.addWidget(QLabel("Siła domieszania oczu:"))
+        ga_str_pct = max(
+            0, min(100, int(round(self.settings.gaze_assist_strength * 100)))
+        )
+        self.sld_ga_strength = QSlider(Qt.Horizontal)
+        self.sld_ga_strength.setRange(0, 100)
+        self.sld_ga_strength.setValue(ga_str_pct)
+        self.lbl_ga_strength = QLabel(f"{ga_str_pct}%")
+        self.sld_ga_strength.valueChanged.connect(
+            self.on_gaze_assist_strength_changed
+        )
+        ga_b1 = QHBoxLayout()
+        ga_b1.addWidget(self.sld_ga_strength)
+        ga_b1.addWidget(self.lbl_ga_strength)
+        ext_layout.addLayout(ga_b1)
+
+        ext_layout.addWidget(QLabel("Martwa strefa środka:"))
+        ga_dz_pct = max(
+            0, min(35, int(round(self.settings.gaze_assist_deadzone * 100)))
+        )
+        self.sld_ga_deadzone = QSlider(Qt.Horizontal)
+        self.sld_ga_deadzone.setRange(0, 35)
+        self.sld_ga_deadzone.setValue(ga_dz_pct)
+        self.lbl_ga_deadzone = QLabel(f"{ga_dz_pct}%")
+        self.sld_ga_deadzone.valueChanged.connect(
+            self.on_gaze_assist_deadzone_changed
+        )
+        ga_b2 = QHBoxLayout()
+        ga_b2.addWidget(self.sld_ga_deadzone)
+        ga_b2.addWidget(self.lbl_ga_deadzone)
+        ext_layout.addLayout(ga_b2)
+
+        ext_layout.addWidget(QLabel("Maks. obrót Yaw oczami:"))
+        ga_yaw_deg = max(
+            0, min(45, int(round(self.settings.gaze_assist_max_yaw_deg)))
+        )
+        self.sld_ga_max_yaw = QSlider(Qt.Horizontal)
+        self.sld_ga_max_yaw.setRange(0, 45)
+        self.sld_ga_max_yaw.setValue(ga_yaw_deg)
+        self.lbl_ga_max_yaw = QLabel(f"{ga_yaw_deg}°")
+        self.sld_ga_max_yaw.valueChanged.connect(
+            self.on_gaze_assist_max_yaw_changed
+        )
+        ga_b3 = QHBoxLayout()
+        ga_b3.addWidget(self.sld_ga_max_yaw)
+        ga_b3.addWidget(self.lbl_ga_max_yaw)
+        ext_layout.addLayout(ga_b3)
+
+        ext_layout.addWidget(QLabel("Maks. pochylenie Pitch oczami:"))
+        ga_pitch_deg = max(
+            0, min(30, int(round(self.settings.gaze_assist_max_pitch_deg)))
+        )
+        self.sld_ga_max_pitch = QSlider(Qt.Horizontal)
+        self.sld_ga_max_pitch.setRange(0, 30)
+        self.sld_ga_max_pitch.setValue(ga_pitch_deg)
+        self.lbl_ga_max_pitch = QLabel(f"{ga_pitch_deg}°")
+        self.sld_ga_max_pitch.valueChanged.connect(
+            self.on_gaze_assist_max_pitch_changed
+        )
+        ga_b4 = QHBoxLayout()
+        ga_b4.addWidget(self.sld_ga_max_pitch)
+        ga_b4.addWidget(self.lbl_ga_max_pitch)
+        ext_layout.addLayout(ga_b4)
+
+        layout.addWidget(grp_ext)
+
+        # 3. Sensitivity & Response Curves
         grp = QGroupBox(
             f"Czułość i Nieliniowe Krzywe Reakcji "
             f"(Limity: ±{self.mechanics.head_yaw_max_output:.0f}° / "
@@ -863,8 +975,65 @@ class BeamEyeTrackerApp(QMainWindow):
         g_layout.addLayout(b4)
 
         layout.addWidget(grp)
+
+        # 4. Per-Axis 6DoF Tuning Grid
+        grp_axes = QGroupBox("Regulacja poszczególnych osi (6DoF)")
+        axis_grid = QGridLayout(grp_axes)
+        axis_grid.setHorizontalSpacing(12)
+        axis_grid.setVerticalSpacing(6)
+        axis_grid.setColumnStretch(1, 1)
+
+        axis_grid.addWidget(QLabel("<b>Włącz</b>"), 0, 0)
+        axis_grid.addWidget(QLabel("<b>Oś</b>"), 0, 1)
+        axis_grid.addWidget(QLabel("<b>Skala</b>"), 0, 2)
+        axis_grid.addWidget(QLabel("<b>Kierunek</b>"), 0, 3)
+
+        axis_labels = {
+            "yaw": "Yaw (Lewo / Prawo)",
+            "pitch": "Pitch (Góra / Dół)",
+            "roll": "Roll (Przechył)",
+            "x": "X (Przesuw bok)",
+            "y": "Y (Góra / Dół)",
+            "z": "Z (Zbliżenie)",
+        }
+
+        self._axis_controls = {}
+        for row_idx, axis in enumerate(SIXDOF_AXES, start=1):
+            cfg = self.settings.axis_configs[axis]
+            chk_en = QCheckBox("")
+            chk_en.setChecked(cfg.enabled)
+            chk_en.toggled.connect(
+                lambda _v, ax=axis: self.on_axis_config_changed(ax)
+            )
+            axis_grid.addWidget(chk_en, row_idx, 0)
+
+            axis_grid.addWidget(QLabel(axis_labels.get(axis, axis.upper())), row_idx, 1)
+
+            spin_scale = QDoubleSpinBox()
+            spin_scale.setRange(0.0, 3.0)
+            spin_scale.setSingleStep(0.05)
+            spin_scale.setDecimals(2)
+            spin_scale.setSuffix("×")
+            spin_scale.setValue(cfg.scale)
+            spin_scale.valueChanged.connect(
+                lambda _v, ax=axis: self.on_axis_config_changed(ax)
+            )
+            axis_grid.addWidget(spin_scale, row_idx, 2)
+
+            chk_inv = QCheckBox("Odwróć")
+            chk_inv.setChecked(cfg.invert)
+            chk_inv.toggled.connect(
+                lambda _v, ax=axis: self.on_axis_config_changed(ax)
+            )
+            axis_grid.addWidget(chk_inv, row_idx, 3)
+
+            self._axis_controls[axis] = (chk_en, spin_scale, chk_inv)
+
+        layout.addWidget(grp_axes)
         layout.addStretch()
-        return w
+
+        scroll.setWidget(content)
+        return scroll
 
     def create_game_conn_subtab(self) -> QWidget:
         w = QWidget()
@@ -933,8 +1102,14 @@ class BeamEyeTrackerApp(QMainWindow):
         return w
 
     def create_overlay_subtab(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 8, 8, 8)
 
         grp = QGroupBox("Konfiguracja Bańki Wzroku (Gaze Overlay)")
         g_layout = QVBoxLayout(grp)
@@ -945,6 +1120,13 @@ class BeamEyeTrackerApp(QMainWindow):
         self.chk_ov_show.toggled.connect(self.set_overlay_enabled)
         g_layout.addWidget(self.chk_ov_show)
 
+        self.chk_ov_obs = QCheckBox(
+            "Ukryj nakładkę w OBS / przechwytywaniu ekranu (Windows)"
+        )
+        self.chk_ov_obs.setChecked(self.settings.overlay_hide_from_capture)
+        self.chk_ov_obs.toggled.connect(self.on_overlay_hide_capture_toggled)
+        g_layout.addWidget(self.chk_ov_obs)
+
         g_layout.addWidget(QLabel("Monitor dla nakładki i kalibracji:"))
         self.cb_overlay_screen = QComboBox()
         self._populate_screen_combo(self.cb_overlay_screen)
@@ -952,6 +1134,17 @@ class BeamEyeTrackerApp(QMainWindow):
             self.on_overlay_screen_changed
         )
         g_layout.addWidget(self.cb_overlay_screen)
+
+        color_row = QHBoxLayout()
+        self.lbl_ov_color_swatch = QLabel()
+        self.lbl_ov_color_swatch.setFixedSize(28, 22)
+        self._refresh_overlay_color_swatch()
+        color_row.addWidget(self.lbl_ov_color_swatch)
+
+        self.btn_ov_color = QPushButton("Kolor bańki wzroku (RGB)...")
+        self.btn_ov_color.clicked.connect(self.on_pick_overlay_color)
+        color_row.addWidget(self.btn_ov_color, 1)
+        g_layout.addLayout(color_row)
 
         g_layout.addWidget(QLabel("Rozmiar bańki (Promień):"))
         self.sld_r = QSlider(Qt.Horizontal)
@@ -1049,7 +1242,9 @@ class BeamEyeTrackerApp(QMainWindow):
 
         layout.addWidget(grp)
         layout.addStretch()
-        return w
+
+        scroll.setWidget(content)
+        return scroll
 
     def create_productivity_subtab(self) -> QWidget:
         w = QWidget()
@@ -1418,6 +1613,147 @@ class BeamEyeTrackerApp(QMainWindow):
             self.settings.performance_profile = prof
             self._push_worker_settings()
 
+    def _refresh_overlay_color_swatch(self) -> None:
+        r, g, b = self.settings.overlay_color_rgb
+        self.lbl_ov_color_swatch.setStyleSheet(
+            f"background-color: rgb({r}, {g}, {b}); "
+            "border: 1px solid #e2e8f0; border-radius: 5px;"
+        )
+
+    def _sync_ingame_controls(self) -> None:
+        """Synchronize all 6DoF, Extended View, and per-axis controls from self.settings."""
+        self.chk_gaze_assist.blockSignals(True)
+        self.chk_gaze_assist.setChecked(self.settings.gaze_assisted_6dof)
+        self.chk_gaze_assist.blockSignals(False)
+
+        ga_str = max(0, min(100, int(round(self.settings.gaze_assist_strength * 100))))
+        self.sld_ga_strength.blockSignals(True)
+        self.sld_ga_strength.setValue(ga_str)
+        self.sld_ga_strength.blockSignals(False)
+        self.lbl_ga_strength.setText(f"{ga_str}%")
+
+        ga_dz = max(0, min(35, int(round(self.settings.gaze_assist_deadzone * 100))))
+        self.sld_ga_deadzone.blockSignals(True)
+        self.sld_ga_deadzone.setValue(ga_dz)
+        self.sld_ga_deadzone.blockSignals(False)
+        self.lbl_ga_deadzone.setText(f"{ga_dz}%")
+
+        ga_yaw = max(0, min(45, int(round(self.settings.gaze_assist_max_yaw_deg))))
+        self.sld_ga_max_yaw.blockSignals(True)
+        self.sld_ga_max_yaw.setValue(ga_yaw)
+        self.sld_ga_max_yaw.blockSignals(False)
+        self.lbl_ga_max_yaw.setText(f"{ga_yaw}°")
+
+        ga_pitch = max(0, min(30, int(round(self.settings.gaze_assist_max_pitch_deg))))
+        self.sld_ga_max_pitch.blockSignals(True)
+        self.sld_ga_max_pitch.setValue(ga_pitch)
+        self.sld_ga_max_pitch.blockSignals(False)
+        self.lbl_ga_max_pitch.setText(f"{ga_pitch}°")
+
+        h_sens = max(20, min(250, int(round(self.settings.head_sensitivity * 100))))
+        self.sld_h_sens.blockSignals(True)
+        self.sld_h_sens.setValue(h_sens)
+        self.sld_h_sens.blockSignals(False)
+        self.lbl_h_sens.setText(f"{self.settings.head_sensitivity:.2f}x")
+
+        dz_val = max(0, min(100, int(round(self.settings.deadzone_rot * 10))))
+        self.sld_dz.blockSignals(True)
+        self.sld_dz.setValue(dz_val)
+        self.sld_dz.blockSignals(False)
+        self.lbl_dz.setText(f"{self.settings.deadzone_rot:.1f}°")
+
+        sm_val = max(0, min(100, int(round(self.settings.smoothing * 100))))
+        for sld in (self.sld_smooth, self.sld_ov_smooth):
+            sld.blockSignals(True)
+            sld.setValue(sm_val)
+            sld.blockSignals(False)
+        self.lbl_smooth.setText(f"{sm_val}%")
+        self.lbl_ov_smooth.setText(f"{sm_val}%")
+
+        lost_idx = self.cb_lost_face_mode.findData(self.settings.lost_face_mode)
+        if lost_idx >= 0:
+            self.cb_lost_face_mode.blockSignals(True)
+            self.cb_lost_face_mode.setCurrentIndex(lost_idx)
+            self.cb_lost_face_mode.blockSignals(False)
+
+        for axis, (chk_en, spin_scale, chk_inv) in self._axis_controls.items():
+            cfg = self.settings.axis_configs[axis]
+            chk_en.blockSignals(True)
+            chk_en.setChecked(cfg.enabled)
+            chk_en.blockSignals(False)
+            spin_scale.blockSignals(True)
+            spin_scale.setValue(cfg.scale)
+            spin_scale.blockSignals(False)
+            chk_inv.blockSignals(True)
+            chk_inv.setChecked(cfg.invert)
+            chk_inv.blockSignals(False)
+
+    def apply_preset(self, preset_name: str) -> None:
+        self.settings = apply_gaming_preset(self.settings, preset_name)
+        self._sync_ingame_controls()
+        self.gaze_overlay.set_smoothing(self.settings.smoothing)
+        self._push_worker_settings()
+
+    def on_gaze_assist_toggled(self, checked: bool) -> None:
+        self.settings.gaze_assisted_6dof = bool(checked)
+        self._push_worker_settings()
+
+    def on_gaze_assist_strength_changed(self, value: int) -> None:
+        clamped = max(0, min(100, int(value)))
+        self.lbl_ga_strength.setText(f"{clamped}%")
+        self.settings.gaze_assist_strength = float(clamped) / 100.0
+        self._push_worker_settings()
+
+    def on_gaze_assist_deadzone_changed(self, value: int) -> None:
+        clamped = max(0, min(35, int(value)))
+        self.lbl_ga_deadzone.setText(f"{clamped}%")
+        self.settings.gaze_assist_deadzone = float(clamped) / 100.0
+        self._push_worker_settings()
+
+    def on_gaze_assist_max_yaw_changed(self, value: int) -> None:
+        clamped = max(0, min(45, int(value)))
+        self.lbl_ga_max_yaw.setText(f"{clamped}°")
+        self.settings.gaze_assist_max_yaw_deg = float(clamped)
+        self._push_worker_settings()
+
+    def on_gaze_assist_max_pitch_changed(self, value: int) -> None:
+        clamped = max(0, min(30, int(value)))
+        self.lbl_ga_max_pitch.setText(f"{clamped}°")
+        self.settings.gaze_assist_max_pitch_deg = float(clamped)
+        self._push_worker_settings()
+
+    def on_axis_config_changed(self, axis: str) -> None:
+        controls = self._axis_controls.get(axis)
+        if controls is None:
+            return
+        chk_en, spin_scale, chk_inv = controls
+        cfg = self.settings.axis_configs[axis]
+        cfg.enabled = bool(chk_en.isChecked())
+        cfg.scale = max(0.0, min(3.0, float(spin_scale.value())))
+        cfg.invert = bool(chk_inv.isChecked())
+        self._push_worker_settings()
+
+    def on_pick_overlay_color(self) -> None:
+        r, g, b = self.settings.overlay_color_rgb
+        picked = QColorDialog.getColor(
+            QColor(r, g, b), self, "Wybierz kolor bańki wzroku"
+        )
+        if not picked.isValid():
+            return
+        rgb = (int(picked.red()), int(picked.green()), int(picked.blue()))
+        self.settings.overlay_color_rgb = rgb
+        self._refresh_overlay_color_swatch()
+        self.gaze_overlay.set_appearance(color_rgb=rgb)
+        self._save_settings()
+
+    def on_overlay_hide_capture_toggled(self, checked: bool) -> None:
+        self.settings.overlay_hide_from_capture = bool(checked)
+        if self.screenshot_path is None:
+            self.gaze_overlay.set_hide_from_capture(bool(checked))
+        else:
+            self.gaze_overlay.hide_from_capture = bool(checked)
+        self._save_settings()
+
     def on_freetrack_toggled(self, checked: bool) -> None:
         self.settings.freetrack_enabled = bool(checked)
         self.freetrack_broadcaster.set_enabled(bool(checked))
@@ -1617,14 +1953,14 @@ class BeamEyeTrackerApp(QMainWindow):
         self.lbl_vor_gain_x.setText(f"{clamped}%")
         self.settings.calibration.head_comp_gain_x = float(clamped) / 100.0
         self.gaze_overlay.set_calibration_profile(self.settings.calibration)
-        self._save_settings()
+        self._push_worker_settings()
 
     def on_vor_gain_y_changed(self, value: int) -> None:
         clamped = max(0, min(350, int(value)))
         self.lbl_vor_gain_y.setText(f"{clamped}%")
         self.settings.calibration.head_comp_gain_y = float(clamped) / 100.0
         self.gaze_overlay.set_calibration_profile(self.settings.calibration)
-        self._save_settings()
+        self._push_worker_settings()
 
     def _sync_vor_sliders(self) -> None:
         prof = self.settings.calibration
@@ -1671,7 +2007,7 @@ class BeamEyeTrackerApp(QMainWindow):
         profile.gaze_offset_y = max(-0.35, min(0.35, 0.5 - float(raw_sy)))
         self.gaze_overlay.set_calibration_profile(profile)
         self._refresh_gaze_offset_label()
-        self._save_settings()
+        self._push_worker_settings()
 
     def reset_gaze_offset(self) -> None:
         """Clear manual center-screen gaze offset correction back to (0.0, 0.0)."""
@@ -1680,7 +2016,7 @@ class BeamEyeTrackerApp(QMainWindow):
         profile.gaze_offset_y = 0.0
         self.gaze_overlay.set_calibration_profile(profile)
         self._refresh_gaze_offset_label()
-        self._save_settings()
+        self._push_worker_settings()
 
     @Slot(dict)
     def on_recenter_applied(self, offsets: dict) -> None:
@@ -1749,7 +2085,7 @@ class BeamEyeTrackerApp(QMainWindow):
         self.gaze_overlay.set_calibration_profile(profile)
         self._sync_calibration_badges()
         self._refresh_gaze_offset_label()
-        self._save_settings()
+        self._push_worker_settings()
 
     @Slot(QImage, object, object)
     def on_frame_received(
