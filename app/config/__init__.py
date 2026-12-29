@@ -1,4 +1,4 @@
-"""Configuration loaders, i18n translations, and persistent user settings store."""
+"""Configuration loaders, game profiles, i18n translations, and persistent user settings store."""
 
 from app.config.i18n import DEFAULT_LANGUAGE, TRANSLATIONS, tr
 from app.config.mechanics_loader import (
@@ -6,6 +6,20 @@ from app.config.mechanics_loader import (
     MECHANICS_KEYS,
     MechanicsConfig,
     load_mechanics,
+)
+from app.config.profiles import (
+    BUILTIN_GAME_PROFILES,
+    PROFILE_ALIASES,
+    PROFILE_PAYLOAD_KEYS,
+    GameProfileSpec,
+    apply_game_profile,
+    apply_profile_payload,
+    delete_custom_profile,
+    extract_profile_payload,
+    get_builtin_profile,
+    get_custom_profile_name,
+    list_builtin_profiles,
+    save_custom_profile,
 )
 from app.config.settings_store import (
     DEFAULT_HOTKEYS,
@@ -31,11 +45,15 @@ from app.config.settings_store import (
 __all__ = [
     "AppSettings",
     "AxisConfig",
+    "BUILTIN_GAME_PROFILES",
     "DEFAULT_HOTKEYS",
     "DEFAULT_LANGUAGE",
     "DEFAULT_MECHANICS_PATH",
+    "GameProfileSpec",
     "MECHANICS_KEYS",
     "MechanicsConfig",
+    "PROFILE_ALIASES",
+    "PROFILE_PAYLOAD_KEYS",
     "SIXDOF_AXES",
     "SettingsStore",
     "TRANSLATIONS",
@@ -46,12 +64,20 @@ __all__ = [
     "VALID_LOST_FACE_MODES",
     "VALID_PERFORMANCE_PROFILES",
     "VALID_TRACKER_BACKENDS",
+    "apply_game_profile",
     "apply_gaming_preset",
+    "apply_profile_payload",
     "default_axis_configs",
     "default_hotkeys",
+    "delete_custom_profile",
+    "extract_profile_payload",
+    "get_builtin_profile",
+    "get_custom_profile_name",
     "get_default_settings_path",
+    "list_builtin_profiles",
     "load_mechanics",
     "load_settings",
+    "save_custom_profile",
     "save_settings",
     "tr",
 ]

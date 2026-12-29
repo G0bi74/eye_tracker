@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -104,6 +105,8 @@ class AppSettings:
     smoothing: float = 0.5
 
     # Gaze-Assisted 6DoF (Extended View) & per-axis 6DoF configuration
+    active_profile_id: str = "default"
+    custom_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
     gaze_assisted_6dof: bool = False
     gaze_assist_strength: float = 0.35
     gaze_assist_deadzone: float = 0.12
@@ -179,6 +182,12 @@ class AppSettings:
             "deadzone_rot": float(self.deadzone_rot),
             "curve_exponent": float(self.curve_exponent),
             "smoothing": float(self.smoothing),
+            "active_profile_id": str(self.active_profile_id).strip() or "default",
+            "custom_profiles": {
+                str(pid): copy.deepcopy(entry)
+                for pid, entry in (self.custom_profiles or {}).items()
+                if isinstance(pid, str) and pid.strip() and isinstance(entry, dict)
+            },
             "gaze_assisted_6dof": bool(self.gaze_assisted_6dof),
             "gaze_assist_strength": max(0.0, min(1.0, float(self.gaze_assist_strength))),
             "gaze_assist_deadzone": max(0.0, min(0.40, float(self.gaze_assist_deadzone))),
@@ -311,6 +320,17 @@ class AppSettings:
                 if axis in raw_axes:
                     axis_configs[axis] = AxisConfig.from_dict(raw_axes.get(axis))
 
+        active_profile_id = (
+            str(data.get("active_profile_id", defaults.active_profile_id)).strip()
+            or defaults.active_profile_id
+        )
+        custom_profiles: dict[str, dict[str, Any]] = {}
+        raw_customs = data.get("custom_profiles")
+        if isinstance(raw_customs, dict):
+            for pid, entry in raw_customs.items():
+                if isinstance(pid, str) and pid.strip() and isinstance(entry, dict):
+                    custom_profiles[pid.strip()] = copy.deepcopy(entry)
+
         return cls(
             camera_index=_int("camera_index", defaults.camera_index, 0, 32),
             fps=_int("fps", defaults.fps, 5, 240),
@@ -328,6 +348,8 @@ class AppSettings:
             deadzone_rot=_float("deadzone_rot", defaults.deadzone_rot, 0.0, 30.0),
             curve_exponent=_float("curve_exponent", defaults.curve_exponent, 0.5, 4.0),
             smoothing=_float("smoothing", defaults.smoothing, 0.0, 1.0),
+            active_profile_id=active_profile_id,
+            custom_profiles=custom_profiles,
             gaze_assisted_6dof=_bool("gaze_assisted_6dof", defaults.gaze_assisted_6dof),
             gaze_assist_strength=_float(
                 "gaze_assist_strength", defaults.gaze_assist_strength, 0.0, 1.0
@@ -382,69 +404,14 @@ class AppSettings:
 
 
 def apply_gaming_preset(settings: AppSettings, preset_name: str) -> AppSettings:
-    """Return a copy of ``settings`` updated with a named 6DoF gaming preset.
+    """Backwards-compatible wrapper applying a named built-in or custom game profile.
 
-    Supported presets:
-    - ``"ets2"``: Euro Truck Simulator 2 / driving (Extended View + level horizon ``roll`` off)
-    - ``"flight"``: Flight sims (MSFS / DCS — full 6DoF + wider pitch Extended View)
-    - ``"default"``: Neutral 1:1 head tracking (Extended View off, all axes 1.0)
+    Delegates to ``app.config.profiles.apply_game_profile`` (supporting all 8 built-in
+    profiles, the ``"flight"`` -> ``"flight_civil"`` alias, and user custom profiles).
     """
-    key = str(preset_name).strip().lower()
-    if key not in VALID_GAMING_PRESETS:
-        raise ValueError(
-            f"Unsupported gaming preset {preset_name!r}; expected one of {VALID_GAMING_PRESETS}"
-        )
+    from app.config.profiles import apply_game_profile
 
-    updated = AppSettings.from_dict(settings.to_dict())
-
-    if key == "ets2":
-        updated.gaze_assisted_6dof = True
-        updated.gaze_assist_strength = 0.45
-        updated.gaze_assist_deadzone = 0.14
-        updated.gaze_assist_max_yaw_deg = 28.0
-        updated.gaze_assist_max_pitch_deg = 10.0
-        updated.head_sensitivity = 1.15
-        updated.deadzone_rot = 1.8
-        updated.smoothing = 0.50
-        updated.lost_face_mode = "hold"
-        updated.axis_configs = {
-            "yaw": AxisConfig(True, 1.35, False),
-            "pitch": AxisConfig(True, 0.85, False),
-            "roll": AxisConfig(False, 0.0, False),
-            "x": AxisConfig(True, 0.50, False),
-            "y": AxisConfig(True, 0.50, False),
-            "z": AxisConfig(True, 0.50, False),
-        }
-    elif key == "flight":
-        updated.gaze_assisted_6dof = True
-        updated.gaze_assist_strength = 0.35
-        updated.gaze_assist_deadzone = 0.10
-        updated.gaze_assist_max_yaw_deg = 25.0
-        updated.gaze_assist_max_pitch_deg = 18.0
-        updated.head_sensitivity = 1.25
-        updated.deadzone_rot = 1.2
-        updated.smoothing = 0.40
-        updated.lost_face_mode = "hold"
-        updated.axis_configs = {
-            "yaw": AxisConfig(True, 1.20, False),
-            "pitch": AxisConfig(True, 1.10, False),
-            "roll": AxisConfig(True, 0.75, False),
-            "x": AxisConfig(True, 0.90, False),
-            "y": AxisConfig(True, 0.90, False),
-            "z": AxisConfig(True, 0.90, False),
-        }
-    else:
-        updated.gaze_assisted_6dof = False
-        updated.gaze_assist_strength = 0.35
-        updated.gaze_assist_deadzone = 0.12
-        updated.gaze_assist_max_yaw_deg = 25.0
-        updated.gaze_assist_max_pitch_deg = 12.0
-        updated.head_sensitivity = 1.0
-        updated.deadzone_rot = 2.0
-        updated.smoothing = 0.50
-        updated.axis_configs = default_axis_configs()
-
-    return updated
+    return apply_game_profile(settings, preset_name)
 
 
 def load_settings(

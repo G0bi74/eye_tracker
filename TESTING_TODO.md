@@ -44,3 +44,18 @@ Gałąź `main` pozostała na w pełni przetestowanym stanie po Etapie 3 (`b7e76
 ### 6. Budowanie samodzielnego `.exe` (opcjonalnie)
 - [ ] Jeśli chcesz przetestować paczkę `.exe`: zainstaluj `pip install pyinstaller` i uruchom `python scripts/build_exe.py --onedir` (lub `--onefile`), a następnie sprawdź uruchomienie z `dist/BeamEyeTrackerClone/`.
 
+---
+
+## Etap 4C — System 8 profili gier, własne profile i przełączanie z zasobnika
+
+### 7. Predefiniowane profile gier (`FEATURES → Kamera w Grze (6DoF)`)
+- [ ] Przeklikaj listę **8 predefiniowanych profili** (`Domyślny 1:1`, `ETS2 / ATS`, `Assetto Corsa / Drift`, `MSFS / X-Plane`, `DCS / IL-2 / War Thunder`, `Star Citizen / Elite`, `Arma 3 / DayZ`, `Farming Sim / SnowRunner`) i sprawdź, że opis pod listą aktualizuje się od razu (również po zmianie języka na `EN`).
+- [ ] Wybierz **`Assetto Corsa / Drift`** → kliknij **`Zastosuj profil`** i sprawdź w grze wyścigowej/driftingowej (lub w OpenTrack): `Roll` wyłączony, niski lag (`Tryb Niskich Opóźnień` włączony, `smoothing 25%`), szybki `Yaw 1.45×`, minimalny `Pitch 0.45×` i `X/Y/Z 0.25×`.
+- [ ] Przetestuj dowolny drugi profil (np. **`DCS / IL-2 / War Thunder`** pod szybkie „check six” lub **`Arma 3 / DayZ`** z wyłączonym `X/Y/Z` i `Roll`) i potwierdź, że zmiana profilu **nie nadpisuje** Twojej kalibracji wzroku, kamery ani portu UDP.
+
+### 8. Własne profile użytkownika i podmenu w zasobniku systemowym
+- [ ] Zmodyfikuj kilka suwaków 6DoF, kliknij **`Zapisz jako własny...`**, wpisz nazwę (np. `Mój Drift AC`) i sprawdź, że pojawia się na liście jako `[Własny] Mój Drift AC` oraz utrzymuje się po restarcie aplikacji.
+- [ ] Zminimalizuj aplikację do zasobnika systemowego, kliknij PPM ikonę w trayu → **`Profil gry`** i przełącz profil bez otwierania głównego okna — potwierdź, że ustawienia i zaznaczenie w menu aktualizują się na żywo.
+- [ ] Wybierz swój profil własny i przetestuj **`Usuń własny`** (przycisk powinien być nieaktywny dla profili wbudowanych).
+
+

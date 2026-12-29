@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QKeySequenceEdit,
     QLabel,
     QLineEdit,
@@ -54,6 +55,14 @@ from PySide6.QtWidgets import (
 
 from app.config.i18n import tr
 from app.config.mechanics_loader import MechanicsConfig, load_mechanics
+from app.config.profiles import (
+    BUILTIN_GAME_PROFILES,
+    apply_game_profile,
+    delete_custom_profile,
+    get_custom_profile_name,
+    list_builtin_profiles,
+    save_custom_profile,
+)
 from app.config.settings_store import (
     SIXDOF_AXES,
     VALID_LANGUAGES,
@@ -61,7 +70,6 @@ from app.config.settings_store import (
     VALID_TRACKER_BACKENDS,
     AppSettings,
     SettingsStore,
-    apply_gaming_preset,
     default_hotkeys,
 )
 from app.core.calibration_math import apply_gaze_calibration
@@ -220,6 +228,7 @@ class BeamEyeTrackerApp(QMainWindow):
             str, tuple[QCheckBox, QDoubleSpinBox, QCheckBox]
         ] = {}
         self.tray_icon: Optional[QSystemTrayIcon] = None
+        self.tray_profiles_menu: Optional[QMenu] = None
         self.act_tray_show: Optional[QAction] = None
         self.act_tray_rec6: Optional[QAction] = None
         self.act_tray_rec_gaze: Optional[QAction] = None
@@ -870,23 +879,54 @@ class BeamEyeTrackerApp(QMainWindow):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(10)
 
-        # 1. Quick Gaming Presets
-        self.grp_presets = QGroupBox("Szybkie Presety Gier")
-        preset_layout = QHBoxLayout(self.grp_presets)
-        preset_layout.setSpacing(8)
+        # 1. Game Profiles Card (8 Built-in + Custom User Profiles)
+        self.grp_presets = QGroupBox("Profile Gier (Predefiniowane i Własne)")
+        preset_v = QVBoxLayout(self.grp_presets)
+        preset_v.setSpacing(8)
 
-        self.btn_preset_ets2 = QPushButton("Preset: ETS2 / Jazda")
-        self.btn_preset_ets2.setObjectName("PrimaryBtn")
-        self.btn_preset_ets2.clicked.connect(lambda: self.apply_preset("ets2"))
-        preset_layout.addWidget(self.btn_preset_ets2)
+        prof_row = QHBoxLayout()
+        prof_row.setSpacing(8)
+        self.lbl_select_profile = QLabel("Profil gry:")
+        prof_row.addWidget(self.lbl_select_profile)
 
-        self.btn_preset_flight = QPushButton("Preset: Lot (MSFS/DCS)")
-        self.btn_preset_flight.clicked.connect(lambda: self.apply_preset("flight"))
-        preset_layout.addWidget(self.btn_preset_flight)
+        self.cb_game_profile = QComboBox()
+        self.cb_game_profile.currentIndexChanged.connect(
+            self.on_game_profile_selection_changed
+        )
+        prof_row.addWidget(self.cb_game_profile, 1)
+        preset_v.addLayout(prof_row)
 
-        self.btn_preset_default = QPushButton("Domyślne 1:1")
-        self.btn_preset_default.clicked.connect(lambda: self.apply_preset("default"))
-        preset_layout.addWidget(self.btn_preset_default)
+        self.lbl_profile_desc = QLabel()
+        self.lbl_profile_desc.setWordWrap(True)
+        self.lbl_profile_desc.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Minimum
+        )
+        self.lbl_profile_desc.setStyleSheet(
+            "color: #a1a1aa; font-size: 12px; background-color: #18191e; "
+            "border: 1px solid #27272a; border-radius: 6px; padding: 8px 10px;"
+        )
+        preset_v.addWidget(self.lbl_profile_desc)
+
+        preset_btns = QHBoxLayout()
+        preset_btns.setSpacing(8)
+
+        self.btn_profile_apply = QPushButton("Zastosuj profil")
+        self.btn_profile_apply.setObjectName("PrimaryBtn")
+        self.btn_profile_apply.clicked.connect(self.on_apply_selected_profile)
+        preset_btns.addWidget(self.btn_profile_apply)
+
+        self.btn_profile_save_custom = QPushButton("Zapisz jako własny...")
+        self.btn_profile_save_custom.clicked.connect(self.on_save_custom_profile)
+        preset_btns.addWidget(self.btn_profile_save_custom)
+
+        self.btn_profile_delete_custom = QPushButton("Usuń własny")
+        self.btn_profile_delete_custom.clicked.connect(
+            self.on_delete_custom_profile
+        )
+        preset_btns.addWidget(self.btn_profile_delete_custom)
+
+        preset_v.addLayout(preset_btns)
+        self._populate_game_profiles(preserve_selected=False)
 
         layout.addWidget(self.grp_presets)
 
@@ -1704,10 +1744,14 @@ class BeamEyeTrackerApp(QMainWindow):
         self.btn_reset_hk.setText(tr("btn_reset_hotkeys", lang))
 
         # In-Game 6DoF subtab
-        self.grp_presets.setTitle(tr("grp_presets", lang))
-        self.btn_preset_ets2.setText(tr("btn_preset_ets2", lang))
-        self.btn_preset_flight.setText(tr("btn_preset_flight", lang))
-        self.btn_preset_default.setText(tr("btn_preset_default", lang))
+        self.grp_presets.setTitle(tr("grp_game_profiles", lang))
+        self.lbl_select_profile.setText(tr("lbl_select_profile", lang))
+        self.btn_profile_apply.setText(tr("btn_profile_apply", lang))
+        self.btn_profile_save_custom.setText(tr("btn_profile_save_custom", lang))
+        self.btn_profile_delete_custom.setText(
+            tr("btn_profile_delete_custom", lang)
+        )
+        self._populate_game_profiles(preserve_selected=True)
         self.grp_ext.setTitle(tr("grp_extended_view", lang))
         self.chk_gaze_assist.setText(tr("chk_gaze_assist", lang))
         self.lbl_ga_strength_title.setText(tr("lbl_gaze_strength", lang))
@@ -1763,6 +1807,9 @@ class BeamEyeTrackerApp(QMainWindow):
         # Tray menu items
         if self.act_tray_show is not None:
             self.act_tray_show.setText(tr("tray_show", lang))
+        if self.tray_profiles_menu is not None:
+            self.tray_profiles_menu.setTitle(tr("tray_game_profile", lang))
+            self._rebuild_tray_profiles_menu()
         if self.act_tray_rec6 is not None:
             self.act_tray_rec6.setText(tr("tray_recenter_6dof", lang))
         if self.act_tray_rec_gaze is not None:
@@ -1826,6 +1873,11 @@ class BeamEyeTrackerApp(QMainWindow):
         self.act_tray_show = QAction("Pokaż okno", self)
         self.act_tray_show.triggered.connect(self.restore_from_tray)
         menu.addAction(self.act_tray_show)
+
+        self.tray_profiles_menu = menu.addMenu(
+            tr("tray_game_profile", self.settings.language)
+        )
+        self._rebuild_tray_profiles_menu()
 
         menu.addSeparator()
 
@@ -1992,8 +2044,141 @@ class BeamEyeTrackerApp(QMainWindow):
             "border: 1px solid #e2e8f0; border-radius: 5px;"
         )
 
+    def _populate_game_profiles(self, preserve_selected: bool = True) -> None:
+        """Populate cb_game_profile with all 8 built-in profiles and custom user profiles."""
+        if not hasattr(self, "cb_game_profile"):
+            return
+        lang = self.settings.language
+        prev_id = (
+            self.cb_game_profile.currentData()
+            if preserve_selected and self.cb_game_profile.count() > 0
+            else self.settings.active_profile_id
+        )
+        target_id = (
+            str(prev_id) if isinstance(prev_id, str) and prev_id else self.settings.active_profile_id
+        )
+
+        self.cb_game_profile.blockSignals(True)
+        self.cb_game_profile.clear()
+        for spec in list_builtin_profiles():
+            self.cb_game_profile.addItem(spec.display_name(lang), spec.profile_id)
+
+        custom_prefix = tr("profile_custom_prefix", lang)
+        for pid, entry in self.settings.custom_profiles.items():
+            name = get_custom_profile_name(entry, pid)
+            self.cb_game_profile.addItem(f"{custom_prefix} {name}", pid)
+
+        idx = self.cb_game_profile.findData(target_id)
+        if idx < 0:
+            idx = self.cb_game_profile.findData(self.settings.active_profile_id)
+        if idx < 0:
+            idx = 0
+        self.cb_game_profile.setCurrentIndex(idx)
+        self.cb_game_profile.blockSignals(False)
+        self._refresh_selected_profile_info()
+
+    def _refresh_selected_profile_info(self) -> None:
+        if not hasattr(self, "cb_game_profile"):
+            return
+        lang = self.settings.language
+        pid = self.cb_game_profile.currentData()
+        if isinstance(pid, str) and pid in BUILTIN_GAME_PROFILES:
+            spec = BUILTIN_GAME_PROFILES[pid]
+            self.lbl_profile_desc.setText(
+                f"<b>{spec.games_hint}</b><br>{spec.description(lang)}"
+            )
+            self.btn_profile_delete_custom.setEnabled(False)
+        elif isinstance(pid, str) and pid in self.settings.custom_profiles:
+            name = get_custom_profile_name(self.settings.custom_profiles[pid], pid)
+            self.lbl_profile_desc.setText(
+                f"<b>{name}</b><br>{tr('profile_custom_desc', lang)}"
+            )
+            self.btn_profile_delete_custom.setEnabled(True)
+        else:
+            self.lbl_profile_desc.setText("")
+            self.btn_profile_delete_custom.setEnabled(False)
+
+    def _rebuild_tray_profiles_menu(self) -> None:
+        if self.tray_profiles_menu is None:
+            return
+        lang = self.settings.language
+        active_id = self.settings.active_profile_id
+        self.tray_profiles_menu.clear()
+
+        for spec in list_builtin_profiles():
+            act = QAction(spec.display_name(lang), self.tray_profiles_menu)
+            act.setCheckable(True)
+            act.setChecked(spec.profile_id == active_id)
+            act.triggered.connect(
+                lambda _checked=False, pid=spec.profile_id: self.apply_preset(pid)
+            )
+            self.tray_profiles_menu.addAction(act)
+
+        if self.settings.custom_profiles:
+            self.tray_profiles_menu.addSeparator()
+            custom_prefix = tr("profile_custom_prefix", lang)
+            for pid, entry in self.settings.custom_profiles.items():
+                name = get_custom_profile_name(entry, pid)
+                act = QAction(
+                    f"{custom_prefix} {name}", self.tray_profiles_menu
+                )
+                act.setCheckable(True)
+                act.setChecked(pid == active_id)
+                act.triggered.connect(
+                    lambda _checked=False, cid=pid: self.apply_preset(cid)
+                )
+                self.tray_profiles_menu.addAction(act)
+
+    def on_game_profile_selection_changed(self, index: int) -> None:
+        self._refresh_selected_profile_info()
+
+    def on_apply_selected_profile(self) -> None:
+        pid = self.cb_game_profile.currentData()
+        if isinstance(pid, str) and pid:
+            self.apply_preset(pid)
+
+    def on_save_custom_profile(self) -> None:
+        lang = self.settings.language
+        name, ok = QInputDialog.getText(
+            self,
+            tr("dlg_save_profile_title", lang),
+            tr("dlg_save_profile_prompt", lang),
+        )
+        cleaned = name.strip() if isinstance(name, str) else ""
+        if not ok or not cleaned:
+            return
+        try:
+            self.settings, new_pid = save_custom_profile(self.settings, cleaned)
+        except ValueError:
+            return
+        self._populate_game_profiles(preserve_selected=False)
+        idx = self.cb_game_profile.findData(new_pid)
+        if idx >= 0:
+            self.cb_game_profile.blockSignals(True)
+            self.cb_game_profile.setCurrentIndex(idx)
+            self.cb_game_profile.blockSignals(False)
+            self._refresh_selected_profile_info()
+        self._rebuild_tray_profiles_menu()
+        self._save_settings()
+
+    def on_delete_custom_profile(self) -> None:
+        pid = self.cb_game_profile.currentData()
+        if not isinstance(pid, str) or pid in BUILTIN_GAME_PROFILES:
+            return
+        was_active = self.settings.active_profile_id == pid
+        try:
+            self.settings = delete_custom_profile(self.settings, pid)
+        except ValueError:
+            return
+        if was_active:
+            self.apply_preset("default")
+        else:
+            self._populate_game_profiles(preserve_selected=False)
+            self._rebuild_tray_profiles_menu()
+            self._save_settings()
+
     def _sync_ingame_controls(self) -> None:
-        """Synchronize all 6DoF, Extended View, and per-axis controls from self.settings."""
+        """Synchronize all 6DoF, Extended View, low-latency, and per-axis controls."""
         self.chk_gaze_assist.blockSignals(True)
         self.chk_gaze_assist.setChecked(self.settings.gaze_assisted_6dof)
         self.chk_gaze_assist.blockSignals(False)
@@ -2042,6 +2227,11 @@ class BeamEyeTrackerApp(QMainWindow):
         self.lbl_smooth.setText(f"{sm_val}%")
         self.lbl_ov_smooth.setText(f"{sm_val}%")
 
+        if hasattr(self, "chk_low_lat"):
+            self.chk_low_lat.blockSignals(True)
+            self.chk_low_lat.setChecked(self.settings.low_latency_mode)
+            self.chk_low_lat.blockSignals(False)
+
         lost_idx = self.cb_lost_face_mode.findData(self.settings.lost_face_mode)
         if lost_idx >= 0:
             self.cb_lost_face_mode.blockSignals(True)
@@ -2061,8 +2251,13 @@ class BeamEyeTrackerApp(QMainWindow):
             chk_inv.blockSignals(False)
 
     def apply_preset(self, preset_name: str) -> None:
-        self.settings = apply_gaming_preset(self.settings, preset_name)
+        try:
+            self.settings = apply_game_profile(self.settings, preset_name)
+        except ValueError:
+            return
         self._sync_ingame_controls()
+        self._populate_game_profiles(preserve_selected=False)
+        self._rebuild_tray_profiles_menu()
         self.gaze_overlay.set_smoothing(self.settings.smoothing)
         self._push_worker_settings()
 

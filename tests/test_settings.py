@@ -557,6 +557,38 @@ class TestSettingsStore(unittest.TestCase):
         self.assertAlmostEqual(sanitized_hi.smart_blur_dim_intensity, 0.1, places=9)
         self.assertAlmostEqual(sanitized_hi.smart_blur_away_yaw_deg, 65.0, places=9)
 
+    def test_etap4c_active_profile_and_custom_profiles_roundtrip(self) -> None:
+        from app.config.profiles import apply_game_profile, save_custom_profile
+
+        mechanics = load_mechanics()
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "etap4c_settings.json"
+            store = SettingsStore(path=settings_path, mechanics=mechanics)
+
+            base = AppSettings(
+                gaze_assisted_6dof=True,
+                gaze_assist_strength=0.58,
+                low_latency_mode=True,
+            )
+            base.axis_configs["yaw"] = AxisConfig(enabled=True, scale=1.60, invert=False)
+            with_custom, custom_id = save_custom_profile(base, "Moj Kokpit")
+
+            store.save(with_custom)
+            loaded = store.load()
+
+            self.assertEqual(loaded.active_profile_id, custom_id)
+            self.assertIn(custom_id, loaded.custom_profiles)
+            self.assertEqual(loaded.custom_profiles[custom_id]["name"], "Moj Kokpit")
+
+            # Applying the reloaded custom profile restores saved parameters cleanly
+            switched = apply_game_profile(loaded, "default")
+            self.assertFalse(switched.gaze_assisted_6dof)
+            reapplied = apply_game_profile(switched, custom_id)
+            self.assertEqual(reapplied.active_profile_id, custom_id)
+            self.assertTrue(reapplied.gaze_assisted_6dof)
+            self.assertAlmostEqual(reapplied.gaze_assist_strength, 0.58, places=9)
+            self.assertAlmostEqual(reapplied.axis_configs["yaw"].scale, 1.60, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()
